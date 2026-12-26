@@ -180,3 +180,13 @@ Baseline: `4e50dc4` passed all four jobs in [CI run 52010172799](https://github.
 Independent re-review: no must-fix issues. Its follow-ups tightened refusal of empty store paths (no schema created) and removed the remaining stale re-authentication wording. `Cache-Control: no-store` on administrator invitation issue/reissue responses is a separate follow-up; this slice adds it to the enrollment response.
 
 No demo gate or package is closed. See the [owner sequence and request totals](../../runbooks/mvp-demo.md#12-owner-sequence--both-providers-and-uninterrupted-comparison).
+
+## Owner live run — both providers and uninterrupted comparison, 2026-12-26
+
+The owner ran the demo segment for `516a036`. The two fresh successful smokes are present in the local ledger: DeepSeek `deepseek-flash`, 37 input/9 output tokens and USD 0.000022 calculated from the supplied price; Mistral `mistral-small-2603`, 22 input/2 output tokens and USD 0.000020 calculated from the owner-supplied price. One preceding Mistral smoke returned `quota_exhausted` with no recorded usage or cost; the handover did not start until after the successful retry. The DeepSeek smoke was not repeated.
+
+- **Handover:** `demo-Xl1cdE/20261226T215754Z-quota-handover-ABaj`. The owner output records one fallback credential use; the quota error was injected, not a provider quota event. The stored task completed with one `effect_confirmed` and one `task_handover_recorded`. The CLI recorded the citation: `rejects_empty_name` failed at `src/validation.rs:27`.
+- **Uninterrupted reference and report:** `demo-Xl1cdE/20261226T215756Z-report-dt4j`. All comparison checks passed. The reference database has one completed task, one `effect_confirmed` and no handover. The answers agree. Usage reports carry two provider-reported usage rows each: 532 input/65 output tokens for the handover and 576 input/58 output for the reference; task-run costs are `unknown`, not zero. The one-line export is clean for both registered project-B canaries (SHA-256 prefix `a54d714a21b8ff11`). This does not establish exact provider-key absence or absence in model input.
+- **Request accounting:** six successful requests by the script paths and usage evidence (four DeepSeek, two Mistral), plus the earlier refused Mistral smoke. The injected turn made no provider connection. The agent read the artifacts and SQLite copies only; the original database and sidecars were unchanged and no live request was made by an agent.
+
+This records the live smoke, handover and comparison segment, not the complete single-task restart/handover/LAN sequence or a new browser disconnect observation.
