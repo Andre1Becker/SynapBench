@@ -68,6 +68,14 @@ Objective: review the documented MVP path at `4e50dc4` (including the follow-up 
 
 Acceptance: record the base CI result, independent findings and dispositions; reproduce or explicitly exercise the failing test ordering and run adjacent fixtures; distinguish retained live evidence from local verification; give the owner the bounded two-provider run and comparison commands. The owner executes the demonstration; no package closure or gate exit is in scope.
 
+## Proposed slice — single-task MVP sequence
+
+Proposed 2026-12-26 under the standing owner approval. Objective: one owner command drives one task ([work plan](../work-plan.md#mvp-acceptance-scenario--recover-a-coding-task-remotely) steps 1–5) through the approved read, a client disconnect observed while the task is `running`, the injected quota error after the confirmed read, a service restart, the handover to provider B and a TLS client reconnect that replays from a cursor persisted on disk, then anonymous and revoked denial and a canary-checked export. A fallback-denied variant reuses the same machinery.
+
+Already covered separately (not rebuilt): the injected 429 with handover and denial in one invocation ([runbook section 7](../runbooks/mvp-demo.md#7-quota-error-injection-at-the-adapter-boundary-provider-b-handover-and-fallback-denial)); restart with primary-route retry after a parked wait; `scripts/mvp/live-remote.sh` and its client (restart and replay, primary route only, approval checkpoint before the read); `scripts/mvp/live-browser-remote.mjs` (browser closed before the task runs). Missing: these on one task, and a disconnect observed during `running`.
+
+Allowed paths: `scripts/mvp/`, `crates/impkeeper-cli/tests/`, `docs/runbooks/mvp-demo.md`, this brief and its evidence file, the MVP task list; `crates/impkeeper-security/src/remote.rs` only for `Cache-Control: no-store` on the administrator enrollment-token issue and reissue responses. No schema, contract or dependency change. Budget: 3 agent-hours, no live provider call, no real credential. Acceptance: the unchanged script passes end to end over loopback TLS against fixture providers (same task id, one confirmed read, cited answer, disconnect during `running`, lossless replay, denials, canary absent from the export and from fixture-observed model input), fails closed on a repeated live step, and the browser disconnect is checked locally outside CI. MVP items 9 and 11 stay open until the owner runs it.
+
 ## Slice history
 
 Accepted slice proposals and their results are recorded verbatim in the [WP15 slice evidence](evidence/WP15-integration-release-slices.md). New accepted slices add one line here and their detail there.
