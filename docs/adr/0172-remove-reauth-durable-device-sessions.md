@@ -1,6 +1,6 @@
 # ADR 0172: Remove owner re-authentication and keep paired device sessions
 
-**Status: accepted** (2026-12-26, [Round 32](../round-32-decisions.md) Q347-Q350).
+**Status: accepted** (2026-12-26, [Round 32](../round-32-decisions.md) Q347-Q350). Passing CI run [52002129306](https://github.com/Andre1Becker/ImpKeeper/actions/runs/52002129306); [owner check](../packages/evidence/WP15-integration-release-slices.md#owner-check-on-the-delivered-build-2026-12-26) recorded.
 
 ## Context
 

@@ -145,3 +145,9 @@ Evidence (fixtures and local real processes only):
 - `cargo test -p impkeeper-cli --test service_product_api cli_serve_paired_device_survives_restart_until_revoked_or_idle`, session-store and remote-boundary tests in `impkeeper-security`.
 - Independent read-only review: five major and three minor findings, fixed; re-review found two high, three medium and one low, of which the token reuse across store configurations, the session-id gap and the unpair message are fixed.
 - Carried forward from the re-review: a revocation that commits while a request is already being authorized can let that one request finish (also before ADR 0172); the browser drops the cookie 400 days after pairing even when in use; `extension review` checks revocation before, not inside, its write transaction; an enrollment token store consumes a token even if storing the session then fails.
+- Delivery: commit `ce85c3c`, passing CI run [52002129306](https://github.com/Andre1Becker/ImpKeeper/actions/runs/52002129306). The local pre-push gate passed; one earlier attempt failed in two pause tests of `service_product_api`. One of them, `cli_serve_pause_and_resume_before_the_provider_answers_completes`, also failed once in eight runs on the unchanged base `e29f336` (pre-existing flake, carried forward).
+
+### Owner check on the delivered build (2026-12-26)
+
+Owner-reported (answer: "Passt"), commit `ce85c3c`, loopback fixture provider, own instance; not verified against the database and no live provider call. Covered: pair once; a task completes without an approval and without a password; a tab reload stays signed in; emergency stop activation and release with the confirmation step only. Not covered by this report: service restart without a new token and refusal of a revoked device (automated evidence above). No package is closed.
+
