@@ -193,7 +193,7 @@ This records the live smoke, handover and comparison segment, not the complete s
 
 ## Single-task MVP sequence result (fixture-backed, 2026-12-26)
 
-Status: implemented, independently reviewed (verdict block; findings fixed below); remote CI recorded separately. No live provider call, real credential or spend.
+Status: accepted under the standing owner approval. Independently reviewed (verdict block; findings fixed below). Implementation commit `0024456`, [CI run 52024330284](https://github.com/Andre1Becker/ImpKeeper/actions/runs/52024330284) green (checks, commit-policy, ui, desktop). This accepts the slice only: WP15 and MVP items 9 and 11 stay open. No live provider call, real credential or spend.
 
 Already working before this slice: injected 429 with handover or denial in one invocation (`crates/impkeeper-cli/tests/provider_route_failover.rs`); restart and primary-route wake; `scripts/mvp/live-remote.sh` with its client (restart and cursor replay, primary-only route); `scripts/mvp/live-browser-remote.mjs` (browser closed before the task ran). No product gap was found: the existing `serve` options express the whole sequence.
 

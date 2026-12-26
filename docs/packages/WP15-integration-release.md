@@ -68,7 +68,7 @@ Objective: review the documented MVP path at `4e50dc4` (including the follow-up 
 
 Acceptance: record the base CI result, independent findings and dispositions; reproduce or explicitly exercise the failing test ordering and run adjacent fixtures; distinguish retained live evidence from local verification; give the owner the bounded two-provider run and comparison commands. The owner executes the demonstration; no package closure or gate exit is in scope.
 
-## Proposed slice — single-task MVP sequence
+## Accepted slice — single-task MVP sequence
 
 Proposed 2026-12-26 under the standing owner approval. Objective: one owner command drives one task ([work plan](../work-plan.md#mvp-acceptance-scenario--recover-a-coding-task-remotely) steps 1–5) through the approved read, a client disconnect observed while the task is `running`, the injected quota error after the confirmed read, a service restart, the handover to provider B and a TLS client reconnect that replays from a cursor persisted on disk, then anonymous and revoked denial and a canary-checked export. The fallback denial is a step of the main run (service 1), not a separate variant.
 
@@ -86,6 +86,7 @@ Accepted slice proposals and their results are recorded verbatim in the [WP15 sl
 
 Per-slice results are in the [slice evidence](evidence/WP15-integration-release-slices.md#result):
 
+- [Single-task MVP sequence result (fixture-backed; accepted under the standing owner approval)](evidence/WP15-integration-release-slices.md#single-task-mvp-sequence-result-fixture-backed-2026-12-26)
 - [Independent pre-demo review](evidence/WP15-integration-release-slices.md#independent-pre-demo-review)
 - [MVP live-evidence preparation result (fixture-backed; open live-path findings listed)](evidence/WP15-integration-release-slices.md#mvp-live-evidence-preparation-result-fixture-backed-2026-12-25)
 - [Reproducible MVP demo fixture and runbook result (fixture-backed, independently reviewed, accepted under the standing owner approval)](evidence/WP15-integration-release-slices.md#reproducible-mvp-demo-fixture-and-runbook-result-fixture-backed-independently-reviewed-accepted-under-the-standing-owner-approval)
