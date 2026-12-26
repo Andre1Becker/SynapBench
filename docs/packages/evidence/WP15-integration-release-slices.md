@@ -151,3 +151,12 @@ Evidence (fixtures and local real processes only):
 
 Owner-reported (answer: "Passt"), commit `ce85c3c`, loopback fixture provider, own instance; not verified against the database and no live provider call. Covered: pair once; a task completes without an approval and without a password; a tab reload stays signed in; emergency stop activation and release with the confirmation step only. Not covered by this report: service restart without a new token and refusal of a revoked device (automated evidence above). No package is closed.
 
+
+## Live evidence — quota denial and write controls, 2026-12-26
+
+Owner-executed on build `18fef84`; the owner pasted the script output, and the run databases were read read-only afterwards. DeepSeek route only; no Mistral credential use.
+
+- **Quota denial** (`live-quota-run.sh deny`, run `20261226T211824Z-quota-deny-Gby8`, database SHA-256 prefix `12370b750ecf7379`): all six checks `ok`. The quota error was **injected**, not a provider quota failure. Task `live-quota-deny` is `waiting_for_quota` with one `effect_confirmed`; the fallback credential was never used. One real request by script design.
+- **Write controls and emergency stop** (`scripts/mvp/live-controls.sh`, run `20261226T211825Z-controls-dKmw`, database SHA-256 prefix `db72ca9497497105`): all checks `ok`, including refusal of a pre-stop approval after release (ADR 0160) and no provider request or effect while stopped. Two tasks `completed` with one `effect_confirmed` each; the task submitted during the stop stays `queued`. At most seven real requests (script check).
+
+This closes no package or gate.

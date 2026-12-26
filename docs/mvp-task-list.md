@@ -12,9 +12,7 @@ Current-only working list for the path to the first MVP demonstration. It lists 
 
 **Open findings** from the [live-evidence preparation](packages/evidence/WP15-integration-release-slices.md#mvp-live-evidence-preparation-result-fixture-backed-2026-12-25) review:
 
-- The live quota denial run is still open; a due retry of provider A is a real request ([runbook §7](runbooks/mvp-demo.md#7-quota-error-injection-at-the-adapter-boundary-provider-b-handover-and-fallback-denial)).
 - Finding 2 (failover target quota wait) did not reproduce and stays open ([investigation](packages/WP05-orchestrator.md#investigation-slice--failover-target-quota-wait)).
-- Emergency stop: approvals surviving a stop and live evidence.
 - Live evidence for scoped provider-key redaction and the usage-report stdout canary guard.
 
 Expect 1–3 fix slices from the first end-to-end run with real providers.

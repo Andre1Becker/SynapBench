@@ -173,3 +173,7 @@ No agent session makes a live provider call without explicit owner authorization
 7. **WP09 local management on the real service.** Open: the owner's manual run of the [work-plan check](../work-plan/extensions-migration.md) with the real UI on a real `impkeeper serve` process: install a local skill disabled, inspect requests, review and activate for project A, load on demand, disable, revoke, and compare the live extensions panel with the database state. The operator commands (`impkeeper extension`) and the [read route and live view](../packages/evidence/WP13-live-ui-dashboards-slices.md#accepted-slice--extensions-read-route-and-minimal-live-extensions-view) are accepted.
 
 Completed by the [owner manual run](../packages/evidence/WP15-integration-release-slices.md#owner-manual-test-on-the-real-service-2026-12-26). No package is closed.
+
+## Findings closed on 2026-12-26 (quota denial and emergency stop)
+
+Both are covered by the [owner-run live evidence](../packages/evidence/WP15-integration-release-slices.md#live-evidence--quota-denial-and-write-controls-2026-12-26): the live quota denial run (injected quota error), and approvals surviving an emergency stop with live evidence (ADR 0160).
