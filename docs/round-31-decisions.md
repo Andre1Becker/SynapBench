@@ -15,6 +15,7 @@ On 2026-12-26 the owner asked to pair smartphones, for example by QR code, and o
 
 ## Amendments
 
+- [Round 32](round-32-decisions.md) Q347 removes the fresh re-authentication clause of Q345.
 - Q342 amends [Round 13](round-13-decisions.md) Q212: the pairing token may appear in the URL fragment of the QR link; it is still sent to the server only in `X-Enrollment-Token`.
 - Q340 amends [Round 22](round-22-decisions.md) Q273 only so far that a worker node may be paired; remote execution stays out of scope for 1.0.
 

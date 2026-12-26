@@ -16,7 +16,7 @@
 // Override: REMOTE, SSH_KEY, API_HOST, API_PORT, REMOTE_CHROME, ROUTE_FILE, RUN_ROOT.
 // The certificate is pinned by SPKI in that browser, not installed in a trust store.
 import { spawn, execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -154,11 +154,9 @@ async function main() {
   const info = JSON.parse(execFileSync(bin, ['certificate', 'generate', '--cert-file', cert, '--key-file', key, '--san', HOST, '--days', '2']).toString());
   spki = execFileSync('bash', ['-c', `openssl x509 -in ${cert} -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`]).toString().trim();
   console.log(`certificate sha256 ${info.sha256_fingerprint}`);
-  const tokenFile = path.join(run, 'enroll.token'), reauthFile = path.join(run, 'owner.reauth');
+  const tokenFile = path.join(run, 'enroll.token');
   execFileSync(bin, ['enrollment', 'issue', '--token-file', tokenFile], { stdio: 'ignore' });
   const token = JSON.parse(execFileSync(bin, ['enrollment', 'show', '--token-file', tokenFile]).toString()).enrollment_token;
-  const reauth = `reauth-${randomBytes(24).toString('hex')}`;
-  writeFileSync(reauthFile, reauth, { mode: 0o600 });
   cpSync(path.join(repo, 'fixtures/mvp/project-a'), path.join(run, 'project-a'), { recursive: true });
 
   const stopFile = path.join(run, 'service.stop');
@@ -186,23 +184,28 @@ async function main() {
       '--poll-millis', '8000', '--max-ticks', '60', '--stop-file', stopFile,
       '--api-addr', `${HOST}:${PORT}`, '--api-allowed-origin', origin,
       '--api-tls-cert', cert, '--api-tls-key', key, '--api-audit-db', path.join(run, 'audit.db'),
-      '--api-enrollment-token-file', tokenFile, '--api-owner-reauth-file', reauthFile, '--api-write', '--ask-read',
+      '--api-enrollment-token-file', tokenFile, '--api-write', '--ask-read',
       '--api-ui-dir', path.join(repo, 'ui/dist/web')], log);
   };
   let service = await serve();
   ok(service.ready.kind === 'product_api_ready', 'service ready over LAN TLS');
 
   const url = `${origin}/?live=1&project=project-a`;
+  // Each phase starts a new browser; the kept cookie stands for the profile of
+  // the paired device, so the one-time token is used exactly once.
+  let pairing;
   const connect = async (b) => {
     const { page } = b, id = (i) => page.getByTestId(i);
+    if (pairing) await page.context().addCookies(pairing);
     const response = await page.goto(url);
     ok(response.status() === 200, 'live page served to agentrunner');
-    await id('live-token-input').fill(token);
-    await id('live-connect').click();
-    await id('live-reauth-secret-input').fill(reauth);
-    await id('live-reauth-button').click();
-    await page.locator('[data-testid="live-reauth-state"][data-reauth="fresh"]').waitFor();
-    ok(true, 'enrolled and re-authenticated in the remote browser');
+    if (!pairing) {
+      await id('live-token-input').fill(token);
+      await id('live-connect').click();
+    }
+    await id('live-project').waitFor();
+    ok(true, pairing ? 'paired browser connected without a token' : 'paired in the remote browser');
+    pairing = await page.context().cookies();
     return id;
   };
   const waitRow = async (page, pattern) => {
@@ -286,7 +289,7 @@ async function main() {
   const output = log.join('');
   ok(output.includes('`rejects_empty_name` failed at `src/validation.rs:27`.') || output.includes('rejects_empty_name'), 'answer names the failed test');
   console.log('answer ' + (output.match(/"answer":"((?:[^"\\]|\\.)*)"/)?.[1] ?? 'not found'));
-  const secrets = [token, reauth];
+  const secrets = [token, ...pairing.map((cookie) => cookie.value)];
   if (live) {
     secrets.push(readFileSync(routeCopy.route.vault_passphrase_file).toString().trim());
     const uses = credentialUses(routeCopy.route.broker_audit_db) - usesBefore;
@@ -298,11 +301,11 @@ async function main() {
 }
 
 try { await main(); console.log(`passed ${passed} checks (${live ? 'live provider' : 'fixture provider'})`); }
-catch (e) { console.error(`FAIL after ${passed}: ${String(e.message).replace(/(enroll|reauth)-[0-9a-f]{16,}/g, '[secret]').slice(0, 900)}`); process.exitCode = 1; }
+catch (e) { console.error(`FAIL after ${passed}: ${String(e.message).replace(/(enroll|tok)-[0-9a-f]{16,}/g, '[secret]').slice(0, 900)}`); process.exitCode = 1; }
 finally {
   console.log('run dir ' + run);
   // Remove secrets and credential copies; databases, logs and screenshot stay.
-  for (const f of ['key.pem', 'enroll.token', 'owner.reauth', 'service.stop', 'stores/provider.vault', 'stores/vault.passphrase']) {
+  for (const f of ['key.pem', 'enroll.token', 'service.stop', 'stores/provider.vault', 'stores/vault.passphrase']) {
     rmSync(path.join(run, f), { force: true });
   }
   if (log.length) writeFileSync(path.join(run, 'service.log'), log.join(''));

@@ -3,7 +3,7 @@ use impkeeper_extensions::approval::ExtensionApprovalVerifier;
 use impkeeper_extensions::approval::{ExtensionApprovalBinding, review_approval_binding};
 use impkeeper_orchestrator::{ExtensionAuthority, extension_approval_scope};
 use impkeeper_security::approvals::{
-    ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof, reject_model_authority,
+    ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 
 const NOW: i64 = 1_800_000_000;
@@ -32,7 +32,7 @@ fn submit_approved(
         .submit(scope.clone(), expires_at, one_time)
         .expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
     store
         .approve(&id, scope, "owner", Some(&proof))
         .expect("approve");
@@ -107,7 +107,7 @@ fn verification_reports_every_fixed_label_and_never_mutates_the_approval() {
         .submit(scope.clone(), Some(NOW), false)
         .expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW - 5);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW - 5);
     assert!(
         store
             .approve(&past_expiry, &scope, "owner", Some(&proof))

@@ -28,7 +28,7 @@ use impkeeper_orchestrator::{
 };
 use impkeeper_orchestrator::{ExtensionAuthority, extension_approval_scope};
 use impkeeper_runtime::mcp::{EndpointIdentity, McpError};
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 use impkeeper_storage::{Database, StorageError, WorkerInput as StorageWorkerInput, migrations};
 
 const ALPHA: &str = "project-alpha";
@@ -64,7 +64,7 @@ fn approved_extension_approval(binding: &ExtensionApprovalBinding) -> String {
     let scope = extension_approval_scope(binding);
     let id = store.submit(scope.clone(), None, false).expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
     store
         .approve(&id, &scope, "owner", Some(&proof))
         .expect("approve");

@@ -91,7 +91,7 @@ function goldenBlocks(): { first: string; second: string; third: string } {
       .slice('data: '.length),
   ) as { event: { payload: Record<string, unknown> } };
   const third = `id: 3\nevent: task_event\ndata: ${JSON.stringify({
-    contract_version: 17,
+    contract_version: 18,
     cursor: 'v1.browser-cursor-frame-3',
     event: { ...payload.event, seq: 3, state_version: 3 },
   })}\n\n`;
@@ -115,7 +115,7 @@ function writeBody(key: string): unknown {
 
 function createdTaskFrame(): string {
   return `id: 1\nevent: task_event\ndata: ${JSON.stringify({
-    contract_version: 17,
+    contract_version: 18,
     cursor: 'v1.browser-cursor-task-gamma-1',
     event: {
       seq: 1,
@@ -135,6 +135,10 @@ async function installLiveRoutes(page: Page): Promise<LiveRequests> {
   const log: LiveRequests = { paths: [], streamUrls: [], streamHeaders: [], enrollHeaders: [] };
   let streamCalls = 0;
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const headers = request.headers();
@@ -182,7 +186,7 @@ async function installLiveRoutes(page: Page): Promise<LiveRequests> {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
           body: `event: resync\ndata: ${JSON.stringify({
-            contract_version: 17,
+            contract_version: 18,
             error: 'resync_required',
             min_seq: 6,
           })}\n\n`,
@@ -285,6 +289,7 @@ test('live workspace connects, replays with cursor reconnect, keeps drafts and s
   expect(
     log.paths.every(
       (url) =>
+        url === '/api/v1/auth/session' ||
         url === '/api/v1/auth/enroll' ||
         url === `/api/v1/projects/${golden.project_id}/tasks` ||
         url === expectedEventPath,
@@ -299,6 +304,10 @@ test('live workspace passes accessibility, keyboard selection and reduced-motion
   const blocks = goldenBlocks();
   let streamCalls = 0;
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const url = route.request().url();
     if (url.endsWith('/api/v1/auth/enroll')) {
       await route.fulfill({
@@ -325,7 +334,7 @@ test('live workspace passes accessibility, keyboard selection and reduced-motion
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
           body: `event: resync\ndata: ${JSON.stringify({
-            contract_version: 17,
+            contract_version: 18,
             error: 'resync_required',
             min_seq: 6,
           })}\n\n`,
@@ -379,16 +388,19 @@ test('live workspace passes accessibility, keyboard selection and reduced-motion
   expect(zoomAxe.violations).toEqual([]);
 });
 
-test('live writer submits a task after owner reauthentication and explicit confirmation', async ({
+test('live writer submits a task after explicit confirmation without a password', async ({
   page,
 }) => {
   const writeLog: {
-    reauth: Array<{ headers: Record<string, string>; body: unknown }>;
     submit: Array<{ headers: Record<string, string>; body: unknown }>;
-  } = { reauth: [], submit: [] };
+  } = { submit: [] };
   const paths: string[] = [];
   let gammaStreamCalls = 0;
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -405,15 +417,6 @@ test('live writer submits a task after owner reauthentication and explicit confi
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      writeLog.reauth.push({ headers: request.headers(), body: request.postDataJSON() });
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.endsWith(`/tasks/task-gamma/events`)) {
       gammaStreamCalls += 1;
       if (gammaStreamCalls === 1) {
@@ -427,7 +430,7 @@ test('live writer submits a task after owner reauthentication and explicit confi
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
           body: `event: resync\ndata: ${JSON.stringify({
-            contract_version: 17,
+            contract_version: 18,
             error: 'resync_required',
             min_seq: 2,
           })}\n\n`,
@@ -440,7 +443,7 @@ test('live writer submits a task after owner reauthentication and explicit confi
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -480,24 +483,6 @@ test('live writer submits a task after owner reauthentication and explicit confi
     'interface_live_goal_draft',
   );
   await expect(page.getByTestId('live-goal-input')).toHaveValue('');
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
-  await expect(page.getByTestId('live-reauth-state')).toContainText('Not reauthenticated');
-
-  const secret = 'owner-reauth-fixture-secret';
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
-  await expect(page.getByTestId('live-reauth-state')).toContainText(
-    'Fresh reauthentication recorded',
-  );
-  expect(writeLog.reauth).toHaveLength(1);
-  expect(writeLog.reauth[0]!.body).toEqual({ password: secret });
-  expect(writeLog.reauth[0]!.headers['x-csrf-token']).toBe(CSRF);
-  expect(writeLog.reauth[0]!.headers['origin']).toBe(BASE_URL);
-  expect(writeLog.reauth[0]!.headers['content-type']).toContain('application/json');
-  await expect(page.getByTestId('live-reauth-secret-input')).toHaveValue('');
-  expect(await page.content()).not.toContain(secret);
-  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(secret);
 
   await page.getByTestId('live-task-id-input').fill('task-gamma');
   await page.getByTestId('live-goal-input').fill('inspect the failing report');
@@ -547,7 +532,6 @@ test('live writer submits a task after owner reauthentication and explicit confi
     paths.filter(
       (pathname) =>
         pathname !== '/api/v1/auth/enroll' &&
-        pathname !== '/api/v1/auth/reauth' &&
         pathname !== `/api/v1/projects/${golden.project_id}/tasks` &&
         !pathname.startsWith(`/api/v1/projects/${golden.project_id}/tasks/`),
     ),
@@ -559,19 +543,22 @@ test('live writer keeps refusals visible, never retries and passes accessibility
 }) => {
   await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
   expectedConsoleErrors = [
-    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
+    'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 400 (Bad Request)',
   ];
-  const secret = 'owner-reauth-fixture-secret';
   let submitCalls = 0;
   const responses = [
-    golden.write.submit_before_reauth!,
+    { status: 409, body: { error: 'emergency_stop_active' } },
     golden.write.submit_duplicate!,
     golden.write.submit_invalid_body!,
     golden.write.submit_invalid_body!,
   ];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const url = route.request().url();
     if (url.endsWith('/api/v1/auth/enroll')) {
       await route.fulfill({
@@ -585,20 +572,12 @@ test('live writer keeps refusals visible, never retries and passes accessibility
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.includes('/events')) {
       await route.fulfill({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -632,9 +611,6 @@ test('live writer keeps refusals visible, never retries and passes accessibility
 
   await page.goto(`/?live=1&project=${golden.project_id}`);
   await connect(page);
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
 
   // Empty, over-long and control-character goals are blocked client-side
   // before any request.
@@ -661,26 +637,17 @@ test('live writer keeps refusals visible, never retries and passes accessibility
   await page.getByTestId('live-goal-input').fill('inspect the failing report');
   await page.getByTestId('live-submit-review').click();
   await page.getByTestId('live-submit-confirm').click();
-  await expect(page.getByTestId('live-write-error')).toContainText(
-    'Fresh reauthentication required',
-  );
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
+  await expect(page.getByTestId('live-write-error')).toContainText('the emergency stop is active');
   await expect(page.getByTestId('live-task-id-input')).toHaveValue('task-gamma');
   await expect(page.getByTestId('live-goal-input')).toHaveValue('inspect the failing report');
   await expect(page.getByTestId('live-submit-confirm-panel')).toHaveCount(0);
   expect(submitCalls).toBe(1);
   await page.waitForTimeout(600);
   expect(submitCalls).toBe(1);
-  expect(await page.content()).not.toContain(secret);
-  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(secret);
 
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await page.getByTestId('live-submit-review').click();
   await page.getByTestId('live-submit-confirm').click();
   await expect(page.getByTestId('live-write-error')).toContainText('Task already exists');
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   expect(submitCalls).toBe(2);
   await expect(page.getByTestId('live-task-task-gamma')).toHaveCount(0);
   await expect(page.getByTestId('live-task-task-alpha')).toContainText('Running');
@@ -727,11 +694,10 @@ test('live task controls stop, cancel and resume only after confirmation and pas
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
-    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
+    'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 404 (Not Found)',
     'Failed to load resource: the server responded with a status of 400 (Bad Request)',
   ];
-  const secret = 'owner-reauth-fixture-secret';
   const controlLog: Array<{
     path: string;
     headers: Record<string, string>;
@@ -742,7 +708,7 @@ test('live task controls stop, cancel and resume only after confirmation and pas
     { status: 200, body: writeBody('control_resume') },
     { status: 200, body: writeBody('control_cancel') },
     { status: 409, body: golden.write.control_version_conflict!.body },
-    { status: 403, body: golden.write.control_before_reauth!.body },
+    { status: 409, body: { error: 'emergency_stop_active' } },
     { status: 409, body: golden.write.control_invalid_transition!.body },
     { status: 409, body: golden.write.control_missing_checkpoint!.body },
     { status: 409, body: golden.write.control_blocked!.body },
@@ -752,6 +718,10 @@ test('live task controls stop, cancel and resume only after confirmation and pas
   let controlIndex = 0;
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -768,20 +738,12 @@ test('live task controls stop, cancel and resume only after confirmation and pas
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.includes('/events')) {
       await route.fulfill({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -893,36 +855,28 @@ test('live task controls stop, cancel and resume only after confirmation and pas
 
   // Refusals keep the fixed labels, the selection and the list; one request
   // per confirmed action and no automatic retry.
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await page.getByTestId('live-control-stop').click();
   await page.getByTestId('live-control-confirm').click();
   await expect(page.getByTestId('live-control-error')).toContainText(
     'Task changed; reload required',
   );
   expect(controlLog).toHaveLength(4);
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await expect(stoppedRow).toHaveAttribute('aria-pressed', 'true');
   await expect(stoppedRow).toContainText('Version 5');
 
-  await page.getByTestId('live-reauth-secret-input').fill('typed-second-secret');
   await page.getByTestId('live-control-stop').click();
   await page.getByTestId('live-control-confirm').click();
   await expect(page.getByTestId('live-control-error')).toContainText(
-    'Fresh reauthentication required',
+    'the emergency stop is active',
   );
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
-  await expect(page.getByTestId('live-reauth-secret-input')).toHaveValue('');
   expect(controlLog).toHaveLength(5);
   await page.waitForTimeout(400);
   expect(controlLog).toHaveLength(5);
-  expect(await page.content()).not.toContain(secret);
 
   for (const [label, expectedLength] of [
     ['Task status does not allow this action', 6],
     ['No retained checkpoint for this task', 7],
-    ['Blocked by a task control guard', 8],
+    ['the emergency stop is active', 8],
     ['Not found', 9],
     ['Request body rejected', 10],
   ] as const) {
@@ -975,7 +929,7 @@ test('live task controls stop, cancel and resume only after confirmation and pas
     paths.every(
       (pathname) =>
         pathname === '/api/v1/auth/enroll' ||
-        pathname === '/api/v1/auth/reauth' ||
+        pathname === '/api/v1/auth/session' ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/events` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/control`,
@@ -1030,11 +984,10 @@ test('live steering sends note-only steering only after confirmation and passes 
   expectedConsoleErrors = [
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
-    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
+    'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 404 (Not Found)',
     'Failed to load resource: the server responded with a status of 400 (Bad Request)',
   ];
-  const secret = 'owner-reauth-fixture-secret';
   const steerLog: Array<{
     path: string;
     headers: Record<string, string>;
@@ -1043,7 +996,7 @@ test('live steering sends note-only steering only after confirmation and passes 
   const steerResponses = [
     { status: 200, body: writeBody('steer_success') },
     { status: 409, body: golden.write.steer_version_conflict!.body },
-    { status: 403, body: golden.write.steer_before_reauth!.body },
+    { status: 409, body: { error: 'emergency_stop_active' } },
     { status: 409, body: golden.write.steer_invalid_transition!.body },
     { status: 404, body: golden.write.steer_not_found!.body },
     { status: 400, body: golden.write.steer_invalid_body!.body },
@@ -1051,6 +1004,10 @@ test('live steering sends note-only steering only after confirmation and passes 
   let steerIndex = 0;
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -1067,20 +1024,12 @@ test('live steering sends note-only steering only after confirmation and passes 
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.includes('/events')) {
       await route.fulfill({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -1192,9 +1141,6 @@ test('live steering sends note-only steering only after confirmation and passes 
 
   // The merged summary version and step feed the next gate; a stale version
   // refusal keeps the list, selection and fresh reauthentication state.
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await page.getByTestId('live-steer-note-input').fill('second steering note');
   await page.getByTestId('live-steer-review').click();
   await expect(confirmText).toContainText('expected version 3');
@@ -1202,25 +1148,18 @@ test('live steering sends note-only steering only after confirmation and passes 
   await page.getByTestId('live-steer-confirm').click();
   await expect(page.getByTestId('live-steer-error')).toContainText('Task changed; reload required');
   expect(steerLog).toHaveLength(2);
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await expect(steeredRow).toHaveAttribute('aria-pressed', 'true');
   await expect(steeredRow).toContainText('Version 3');
 
   // A fresh_reauth_required refusal clears the reauthentication state and the
-  // typed secret; one request per confirmed action and no automatic retry.
-  await page.getByTestId('live-reauth-secret-input').fill('typed-second-secret');
+  // one request per confirmed action and no automatic retry.
   await page.getByTestId('live-steer-note-input').fill('third steering note');
   await page.getByTestId('live-steer-review').click();
   await page.getByTestId('live-steer-confirm').click();
-  await expect(page.getByTestId('live-steer-error')).toContainText(
-    'Fresh reauthentication required',
-  );
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
-  await expect(page.getByTestId('live-reauth-secret-input')).toHaveValue('');
+  await expect(page.getByTestId('live-steer-error')).toContainText('the emergency stop is active');
   expect(steerLog).toHaveLength(3);
   await page.waitForTimeout(400);
   expect(steerLog).toHaveLength(3);
-  expect(await page.content()).not.toContain(secret);
 
   for (const [label, expectedLength] of [
     ['Task status does not allow this action', 4],
@@ -1279,7 +1218,7 @@ test('live steering sends note-only steering only after confirmation and passes 
     paths.every(
       (pathname) =>
         pathname === '/api/v1/auth/enroll' ||
-        pathname === '/api/v1/auth/reauth' ||
+        pathname === '/api/v1/auth/session' ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/events` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/steer`,
@@ -1298,6 +1237,10 @@ test('live steering sends invalidation-only steering only after confirmation and
   }> = [];
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -1319,7 +1262,7 @@ test('live steering sends invalidation-only steering only after confirmation and
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -1488,6 +1431,10 @@ test('live emergency stop loads on demand and activates or releases only after c
   }> = [];
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -1509,7 +1456,7 @@ test('live emergency stop loads on demand and activates or releases only after c
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -1708,12 +1655,11 @@ test('live approval inbox loads on demand and decides only after confirmation an
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
-    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
+    'Failed to load resource: the server responded with a status of 409 (Conflict)',
     'Failed to load resource: the server responded with a status of 404 (Not Found)',
     'Failed to load resource: the server responded with a status of 400 (Bad Request)',
     'Failed to load resource: the server responded with a status of 400 (Bad Request)',
   ];
-  const secret = 'owner-reauth-fixture-secret';
   const approvalListBody = golden.write.approvals_list!.body as {
     contract_version: number;
     project_id: string;
@@ -1739,7 +1685,7 @@ test('live approval inbox loads on demand and decides only after confirmation an
     { status: 200, body: golden.write.approval_decision_deny!.body },
     { status: 409, body: golden.write.approval_decision_expired!.body },
     { status: 409, body: golden.write.approval_decision_invalid_transition!.body },
-    { status: 403, body: golden.write.approval_decision_before_reauth!.body },
+    { status: 409, body: { error: 'emergency_stop_active' } },
     { status: 404, body: golden.write.approval_decision_not_found!.body },
     { status: 400, body: golden.write.approval_decision_invalid_body!.body },
   ];
@@ -1748,6 +1694,10 @@ test('live approval inbox loads on demand and decides only after confirmation an
   let approvalListOmitLast = false;
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -1764,20 +1714,12 @@ test('live approval inbox loads on demand and decides only after confirmation an
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.includes('/events')) {
       await route.fulfill({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -1971,10 +1913,6 @@ test('live approval inbox loads on demand and decides only after confirmation an
   });
   await expect(page.locator('[data-testid^="live-approval-approval-"]')).toHaveCount(2);
 
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
-
   // approval_expired, decision invalid_transition and the approval-specific
   // text keep the list and the fresh reauthentication state.
   await page.getByTestId('live-approval-approve-approval-000003').click();
@@ -1986,7 +1924,6 @@ test('live approval inbox loads on demand and decides only after confirmation an
     decision: 'approve',
     expected_scope_hash: approvalHash('approval-000003'),
   });
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await expect(page.getByTestId('live-approval-approval-000003')).toBeVisible();
 
   await page.getByTestId('live-approval-deny-approval-000003').click();
@@ -2002,23 +1939,18 @@ test('live approval inbox loads on demand and decides only after confirmation an
     decision: 'deny',
     expected_scope_hash: approvalHash('approval-000003'),
   });
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
   await expect(page.locator('[data-testid^="live-approval-approval-"]')).toHaveCount(2);
 
   // A fresh_reauth_required refusal clears the reauthentication state and the
-  // typed secret; one request per confirmed action and no automatic retry.
-  await page.getByTestId('live-reauth-secret-input').fill('typed-second-secret');
+  // one request per confirmed action and no automatic retry.
   await page.getByTestId('live-approval-approve-approval-000003').click();
   await page.getByTestId('live-approval-confirm').click();
   await expect(page.getByTestId('live-approval-error')).toContainText(
-    'Fresh reauthentication required',
+    'the emergency stop is active',
   );
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
-  await expect(page.getByTestId('live-reauth-secret-input')).toHaveValue('');
   expect(decisionLog).toHaveLength(6);
   await page.waitForTimeout(400);
   expect(decisionLog).toHaveLength(6);
-  expect(await page.content()).not.toContain(secret);
   await expect(page.locator('[data-testid^="live-approval-approval-"]')).toHaveCount(2);
 
   // A load refusal shows the fixed label with the list unchanged.
@@ -2123,7 +2055,7 @@ test('live approval inbox loads on demand and decides only after confirmation an
     paths.every(
       (pathname) =>
         pathname === '/api/v1/auth/enroll' ||
-        pathname === '/api/v1/auth/reauth' ||
+        pathname === '/api/v1/auth/session' ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/events` ||
         pathname === `/api/v1/projects/${golden.project_id}/approvals` ||
@@ -2138,9 +2070,8 @@ test('live route scope loads on demand and changes only after confirmation and p
   await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
   expectedConsoleErrors = [
     'Failed to load resource: the server responded with a status of 409 (Conflict)',
-    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
+    'Failed to load resource: the server responded with a status of 409 (Conflict)',
   ];
-  const secret = 'owner-reauth-fixture-secret';
   const listBody = golden.write.route_scope_list!.body;
   const setBody = golden.write.route_scope_set!.body;
   const setApprovedBody = golden.write.route_scope_set_approved!.body;
@@ -2165,6 +2096,10 @@ test('live route scope loads on demand and changes only after confirmation and p
   const paths: string[] = [];
   let setMode: 'normal' | 'pinRequired' | 'approved' | 'beforeReauth' = 'normal';
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -2181,20 +2116,12 @@ test('live route scope loads on demand and changes only after confirmation and p
       });
       return;
     }
-    if (url.endsWith('/api/v1/auth/reauth')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(golden.write.reauth_success!.body),
-      });
-      return;
-    }
     if (url.includes('/events')) {
       await route.fulfill({
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -2259,9 +2186,9 @@ test('live route scope loads on demand and changes only after confirmation and p
       }
       if (setMode === 'beforeReauth') {
         await route.fulfill({
-          status: 403,
+          status: 409,
           contentType: 'application/json',
-          body: JSON.stringify(golden.write.route_scope_before_reauth!.body),
+          body: JSON.stringify({ error: 'emergency_stop_active' }),
         });
         return;
       }
@@ -2496,22 +2423,15 @@ test('live route scope loads on demand and changes only after confirmation and p
 
   // fresh_reauth_required clears the reauthentication state and typed secret
   // with the listing unchanged and no automatic retry.
-  await page.getByTestId('live-reauth-secret-input').fill(secret);
-  await page.getByTestId('live-reauth-button').click();
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'fresh');
-  await page.getByTestId('live-reauth-secret-input').fill('typed-second-secret');
   setMode = 'beforeReauth';
   await page.getByTestId('live-route-scope-set-review').click();
   await page.getByTestId('live-route-scope-set-confirm').click();
   await expect(page.getByTestId('live-route-scope-error')).toContainText(
-    'Fresh reauthentication required',
+    'the emergency stop is active',
   );
-  await expect(page.getByTestId('live-reauth-state')).toHaveAttribute('data-reauth', 'none');
-  await expect(page.getByTestId('live-reauth-secret-input')).toHaveValue('');
   expect(writeLog).toHaveLength(5);
   await page.waitForTimeout(400);
   expect(writeLog).toHaveLength(5);
-  expect(await page.content()).not.toContain(secret);
   await expect(approvedRow).toBeVisible();
 
   // Keep a route-scope confirmation gate open while auditing accessibility.
@@ -2560,7 +2480,7 @@ test('live route scope loads on demand and changes only after confirmation and p
     paths.every(
       (pathname) =>
         pathname === '/api/v1/auth/enroll' ||
-        pathname === '/api/v1/auth/reauth' ||
+        pathname === '/api/v1/auth/session' ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks` ||
         pathname === `/api/v1/projects/${golden.project_id}/tasks/task-alpha/events` ||
         pathname === `/api/v1/projects/${golden.project_id}/route-scope` ||
@@ -2588,6 +2508,10 @@ test('live cursor retention resumes the stored cursor on reload without duplicat
   let secondSent = false;
   let thirdSent = false;
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -2805,6 +2729,10 @@ test('live extensions panel loads on demand, stays read-only and passes accessib
   let releaseExtension: (() => void) | null = null;
   const paths: string[] = [];
   await page.route(/\/api\/v1\//, async (route: Route) => {
+    if (route.request().url().endsWith('/api/v1/auth/session')) {
+      await route.fulfill({ status: 204 });
+      return;
+    }
     const request = route.request();
     const url = request.url();
     const pathname = new URL(url).pathname;
@@ -2826,7 +2754,7 @@ test('live extensions panel loads on demand, stays read-only and passes accessib
         status: 200,
         headers: { 'content-type': 'text/event-stream' },
         body: `event: resync\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           error: 'resync_required',
           min_seq: 2,
         })}\n\n`,
@@ -3275,7 +3203,7 @@ async function installOpenStream(
   await page.route(/\/results\/\d+$/, (route) =>
     route.fulfill({
       json: {
-        contract_version: 17,
+        contract_version: 18,
         project_id: golden.project_id,
         task_id: golden.task_id,
         seq: Number(route.request().url().split('/').at(-1)),
@@ -3308,7 +3236,7 @@ async function installOpenStream(
       .map(
         (seq) =>
           `id: ${seq}\nevent: task_event\ndata: ${JSON.stringify({
-            contract_version: 17,
+            contract_version: 18,
             cursor: `v1.anchor-${taskId}-${seq}`,
             event: {
               seq,
@@ -3585,7 +3513,7 @@ test('live task stream shows a confirmed tool result without moving the reader',
     await held;
     await route.fulfill({
       json: {
-        contract_version: 17,
+        contract_version: 18,
         project_id: golden.project_id,
         task_id: golden.task_id,
         seq: 12,
@@ -3664,4 +3592,29 @@ test('live task stream keeps a short list in place when an entry overflows it', 
     'aria-disabled',
     'true',
   );
+});
+
+test('live workspace resumes a paired browser after a reload without a token', async ({ page }) => {
+  await installLiveRoutes(page);
+  let paired = false;
+  await page.route('**/api/v1/auth/session', (route) =>
+    paired
+      ? route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            session_id: 'session-2',
+            csrf_token: CSRF,
+            projects: [golden.project_id],
+          }),
+        })
+      : route.fulfill({ status: 204 }),
+  );
+  await page.goto(`/?live=1&project=${golden.project_id}`);
+  await connect(page);
+  await expect(page.getByTestId('live-project')).toHaveText(golden.project_id);
+  paired = true;
+  await page.reload();
+  await expect(page.getByTestId('live-project')).toHaveText(golden.project_id);
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
 });

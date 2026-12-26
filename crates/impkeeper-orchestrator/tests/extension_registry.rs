@@ -15,7 +15,7 @@ use impkeeper_extensions::approval::{
     review_approval_binding,
 };
 use impkeeper_orchestrator::{ExtensionAuthority, extension_approval_scope};
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 
 use impkeeper_orchestrator::{
     ActivationState, Availability, CatalogFilter, CheckpointDraft, EXTENSION_SCHEMA_REASON,
@@ -79,7 +79,7 @@ fn approved_extension_approval(binding: &ExtensionApprovalBinding) -> String {
     let scope = extension_approval_scope(binding);
     let id = store.submit(scope.clone(), None, false).expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
     store
         .approve(&id, &scope, "owner", Some(&proof))
         .expect("approve");
@@ -3249,7 +3249,7 @@ fn approval_store_refusals_write_nothing_and_never_consume_approvals() {
      -> String {
         let id = store.submit(scope.clone(), expires_at, one_time).unwrap();
         let principal = reject_model_authority("owner").unwrap();
-        let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+        let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
         store.approve(&id, scope, "owner", Some(&proof)).unwrap();
         id
     };
@@ -3374,7 +3374,7 @@ fn activation_approval_is_bound_to_exact_scope_and_never_consumed() {
     let project_scope = extension_approval_scope(&project_binding);
     let project_id = store.submit(project_scope.clone(), None, true).unwrap();
     let principal = reject_model_authority("owner").unwrap();
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
     store
         .approve(&project_id, &project_scope, "owner", Some(&proof))
         .unwrap();
@@ -3434,7 +3434,7 @@ fn project_deletion_approval_is_required_bound_and_not_consumed() {
         |scope: &impkeeper_security::approvals::ApprovalScope, one_time: bool| -> String {
             let id = store.submit(scope.clone(), None, one_time).unwrap();
             let principal = reject_model_authority("owner").unwrap();
-            let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+            let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
             store.approve(&id, scope, "owner", Some(&proof)).unwrap();
             id
         };

@@ -13,7 +13,7 @@
 // never printed.
 
 import { spawn, execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -22,7 +22,6 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -99,15 +98,12 @@ function start(command, args, output) {
 
 async function main() {
   const tokenFile = path.join(run, 'enroll.token');
-  const reauthFile = path.join(run, 'owner.reauth');
   const secrets = [];
   execFileSync(bin, ['enrollment', 'issue', '--token-file', tokenFile], { stdio: 'ignore' });
   const token = JSON.parse(
     execFileSync(bin, ['enrollment', 'show', '--token-file', tokenFile]).toString(),
   ).enrollment_token;
-  const reauth = `reauth-${randomBytes(24).toString('hex')}`;
-  writeFileSync(reauthFile, reauth, { mode: 0o600 });
-  secrets.push(token, reauth);
+  secrets.push(token);
   cpSync(path.join(repo, 'fixtures/mvp', PROJECT), path.join(run, PROJECT), { recursive: true });
 
   const providerLog = [];
@@ -152,8 +148,6 @@ async function main() {
       path.join(run, 'audit.db'),
       '--api-enrollment-token-file',
       tokenFile,
-      '--api-owner-reauth-file',
-      reauthFile,
       '--api-write',
       '--ask-read',
       '--api-ui-dir',
@@ -165,7 +159,8 @@ async function main() {
   browser = await chromium.launch(
     process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {},
   );
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   page.setDefaultTimeout(TIMEOUT);
   const problems = [];
   page.on('pageerror', (error) => problems.push(`page error: ${error.message}`));
@@ -215,10 +210,17 @@ async function main() {
   await byId('live-task-list-empty').waitFor();
   ok(true, 'enrolled and loaded the empty task list');
 
-  await byId('live-reauth-secret-input').fill(reauth);
-  await byId('live-reauth-button').click();
-  await page.locator('[data-testid="live-reauth-state"][data-reauth="fresh"]').waitFor();
-  ok(true, 'fresh owner reauthentication recorded');
+  const noPassword = async () => (await page.locator('input[type="password"]').count()) === 0;
+  ok(await noPassword(), 'the connected view asks for no password');
+
+  await page.reload();
+  await byId('live-task-list-empty').waitFor();
+  ok(await noPassword(), 'tab reload keeps the pairing without a new token');
+  const second = await page.context().newPage();
+  await second.goto(`${origin}/?live=1&project=${PROJECT}`);
+  await second.getByTestId('live-task-list-empty').waitFor();
+  await second.close();
+  ok(true, 'a new tab is paired without a token');
 
   await byId('live-task-id-input').fill(TASK);
   await byId('live-goal-input').fill(GOAL);
@@ -298,39 +300,78 @@ async function main() {
   await page.waitForFunction(() => window.cspViolations.length > 0);
   ok(true, 'violation listener positive control');
 
-  // A second device at phone width loses its session when the service restarts.
-  await page.setViewportSize({ width: 390, height: 844 });
-  const recorded = await events();
-  const service = children.at(-1);
-  const exited = new Promise((resolve) => service.once('exit', resolve));
-  service.kill();
-  await exited;
-  // With the service stopped, replace the consumed token as the runbook does.
-  execFileSync(bin, ['enrollment', 'reissue', '--token-file', tokenFile], { stdio: 'ignore' });
-  const renewed = JSON.parse(
-    execFileSync(bin, ['enrollment', 'show', '--token-file', tokenFile]).toString(),
-  ).enrollment_token;
-  secrets.push(renewed);
-  await start(bin, serveArgs, serviceLog);
-  await byId('live-session-ended').waitFor();
+  // Emergency stop: click, then confirm; no password at either step.
+  await byId('live-emergency-load').click();
+  await byId('live-emergency-activate').click();
+  await byId('live-emergency-activate-confirm').click();
+  await byId('live-emergency-active').filter({ hasText: /^Active$/ }).waitFor();
+  ok(await noPassword(), 'emergency stop activated after one confirmation');
+  await byId('live-task-id-input').fill('task-refused');
+  await byId('live-goal-input').fill(GOAL);
+  await byId('live-submit-review').click();
+  await byId('live-submit-confirm').click();
+  await byId('live-task-task-refused').click();
+  await byId('live-control-pause').click();
+  await byId('live-control-confirm').click();
+  await byId('live-control-status').filter({ hasText: 'pause accepted' }).waitFor();
+  await byId('live-control-resume').click();
+  await byId('live-control-confirm').click();
+  await byId('live-control-error').filter({ hasText: 'emergency stop is active' }).waitFor();
+  ok(true, 'a refused control names the active emergency stop');
   ok(
-    /new one-time enrollment token/.test(await byId('live-session-ended').innerText()),
-    'restart ends the session visibly at phone width',
+    (await byId('live-emergency-review-release').innerText()) === 'Release emergency stop',
+    'release button wording',
   );
-  ok((await row.count()) === 0, 'ended session leaves no task data on screen');
-  await byId('live-token-input').fill(renewed);
-  await byId('live-connect').click();
-  await row.click();
-  await count.waitFor();
-  const replayDeadline = Date.now() + TIMEOUT;
-  while ((await events()) !== recorded && Date.now() < replayDeadline) {
-    await page.waitForTimeout(200);
+  await byId('live-emergency-review-release').click();
+  ok(
+    (await byId('live-emergency-release-confirm').innerText()) === 'Confirm release',
+    'release confirmation wording',
+  );
+  await byId('live-emergency-release-confirm').click();
+  await byId('live-emergency-active').filter({ hasText: /^Inactive$/ }).waitFor();
+  ok(true, 'emergency stop released');
+
+  // The pairing survives a service restart; no token is reissued.
+  await page.setViewportSize({ width: 390, height: 844 });
+  async function restart() {
+    const service = children.at(-1);
+    const exited = new Promise((resolve) => service.once('exit', resolve));
+    service.kill();
+    await exited;
+    await start(bin, serveArgs, serviceLog);
   }
-  ok((await events()) === recorded, `re-enrolled device replays all ${recorded} events`);
+  await restart();
+  await page.reload();
+  await row.waitFor();
+  ok(/completed/i.test(await row.innerText()), 'paired browser reads the task after the restart');
+  ok(await noPassword(), 'no token and no password after the restart');
   ok(
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'no horizontal overflow at phone width',
   );
+
+  // Revocation: kept cookie stays refused, also after another restart.
+  const kept = await page.context().cookies();
+  secrets.push(...kept.map((cookie) => cookie.value));
+  await byId('live-unpair').click();
+  await byId('live-unpair-confirm').click();
+  await byId('live-connect-form').waitFor();
+  ok(true, 'device unpaired from the UI without a password');
+  await restart();
+  await page.context().addCookies(kept);
+  await page.reload();
+  await byId('live-connect-form').waitFor();
+  const probe = await page.evaluate(async () => (await fetch('/api/v1/auth/session')).status);
+  ok(probe === 401, `revoked device refused after restart (${probe})`);
+  const devices = JSON.parse(
+    execFileSync(bin, [
+      'enrollment',
+      'devices',
+      '--session-store',
+      path.join(run, 'service.sqlite.sessions'),
+    ]).toString(),
+  ).devices;
+  ok(devices.length === 1 && devices[0].revoked, 'operator device list shows the revocation');
 
   const output = serviceLog.join('') + providerLog.join('');
   ok(output.includes('"tick"'), 'service output captured');
@@ -346,6 +387,8 @@ async function main() {
   ]);
   ok(audit.includes('/api/v1/auth/enroll'), 'audit database holds the enrollment row');
   ok(!secrets.some((secret) => audit.includes(secret)), 'no secret in audit database');
+  const sessions = readFileSync(path.join(run, 'service.sqlite.sessions'));
+  ok(!secrets.some((secret) => sessions.includes(secret)), 'no raw token in the session store');
 }
 
 try {
@@ -353,7 +396,7 @@ try {
   console.log(`passed ${passed} checks (local real-process evidence, fixture provider)`);
 } catch (error) {
   // Messages may quote filled values; never echo a generated secret.
-  const message = String(error.message).replace(/(enroll|reauth)-[0-9a-f]{16,}/g, '[secret]');
+  const message = String(error.message).replace(/(enroll|tok)-[0-9a-f]{16,}/g, '[secret]');
   console.error(`FAIL after ${passed} checks: ${message}`);
   process.exitCode = 1;
 } finally {

@@ -119,3 +119,29 @@ Agent-executed without any provider call. Each run database was copied, the copy
 | `20261225T185951Z-browser-live-EQncef` | `task-remote-browser` | `completed` | `44a5d81028bd9c58` |
 
 **Limit:** all four usage reports hold zero cost records, including runs with billed provider requests. The reports therefore do not show spend, and the zero in the denial run is not proof that nothing was spent; the broker audit (no `mistral-key` use) remains the evidence for that run.
+
+## Owner manual test on the real service (2026-12-26)
+
+Owner run on the build before [ADR 0172](../../adr/0172-remove-reauth-durable-device-sessions.md), real `impkeeper serve` with the web UI, loopback fixture provider, no live provider call. "Database" means confirmed by read-only inspection of the run's service database; "owner" means reported by the owner only.
+
+| Check | Result | Basis |
+|---|---|---|
+| Skill management: install, review, activate, load, deactivate, load refused, revoke, activate refused | passed | database (extension audit and activation rows); panel states: owner |
+| Emergency stop activate and release, test task halted and then run | passed | database (stop history: activated, released) |
+| Task stop | passed | database |
+| Pause | passed | owner only (no database trace) |
+| Task run with approval and resume | completed | observed on the old build |
+
+Findings: re-authentication on every write and on the emergency stop, a new one-time token after a tab reload, "Review release" wording, "Blocked by a task control guard" hiding the active stop, and extension review requests accepted for a revoked version. All are addressed by [ADR 0172](../../adr/0172-remove-reauth-durable-device-sessions.md) ([Round 32](../../round-32-decisions.md)).
+
+## Accepted slice — no re-authentication and durable device pairing
+
+Brief (standing owner approval). Objective: the Round 32 instructions. Allowed: security, CLI, orchestrator, storage and UI code, their tests, `scripts/`, runbooks, contracts and records. Budget: one agent session, €0, no live provider call, one independent review with re-review. Acceptance: real-browser check (enroll once, reload and restart without a token, every write without a password, revoked device refused after restart) and real-process tests for persisted sessions, expiry, revocation and cross-site refusal.
+
+Evidence (fixtures and local real processes only):
+
+- `node scripts/live-browser-check.mjs`: 36 checks passed.
+- `node scripts/mvp/live-browser-remote.mjs` over LAN TLS with the browser on a second machine: 27 checks passed, one pairing across two service restarts.
+- `cargo test -p impkeeper-cli --test service_product_api cli_serve_paired_device_survives_restart_until_revoked_or_idle`, session-store and remote-boundary tests in `impkeeper-security`.
+- Independent read-only review: five major and three minor findings, fixed; re-review found two high, three medium and one low, of which the token reuse across store configurations, the session-id gap and the unpair message are fixed.
+- Carried forward from the re-review: a revocation that commits while a request is already being authorized can let that one request finish (also before ADR 0172); the browser drops the cookie 400 days after pairing even when in use; `extension review` checks revocation before, not inside, its write transaction; an enrollment token store consumes a token even if storing the session then fails.

@@ -10,21 +10,21 @@ Last reviewed: 2026-12-26. Accepted slices are fixture-backed unless a package r
 |---|---|---|
 | [WP00 Discovery](packages/WP00-discovery.md) | Complete | — |
 | [WP01 Foundation](packages/WP01-foundation.md) | Complete | Remaining installation doctor checks (Round 23); first-run and `project new`/`profile new` wizards (Round 25) |
-| [WP02 Security and vault](packages/WP02-security-vault.md) | Complete | Independent security review (Gate E); passkey amendment for WP16; data classes and disclosure profiles (Q278, with WP03); emergency-stop follow-ups (live evidence and grant-store binding) |
+| [WP02 Security and vault](packages/WP02-security-vault.md) | Complete | Independent security review (Gate E); data classes and disclosure profiles (Q278, with WP03); emergency-stop follow-ups (live evidence and grant-store binding) |
 | [WP03 Provider adapters](packages/WP03-provider-adapters.md) | Complete (fixture scope; live smoke runs recorded) | Live evidence for changed routes; live plan-quota usage probe (Round 29); data classes (Q278, with WP02) |
 | [WP04 Runtime and tools](packages/WP04-runtime-tools.md) | Complete (fixture scope) | Real toolchain execution; steering invalidation on dispatch paths other than runner and service loop; live smoke evidence |
 | [WP05 Orchestrator](packages/WP05-orchestrator.md) | In progress | Checkpoint fork (Q275); agent arbitration (second Q277 sentence); automatic impact-budget admission in runner and tool loop; ETA (Q252/Q253) and activity-office inspector; closure and Gate C |
 | [WP06 Quota and failover](packages/WP06-quota-failover.md) | In progress — all five scope items delivered | Live quota, billing and reset tests with real payloads; separately authorized paid fallback; WP15 review; closure and Gate C |
 | [WP07 Context engine](packages/WP07-context-engine.md) | In progress | Live provider, embedding, compression and ranking evidence; compression-compatibility signal (Round 26); WP15 review; closure and Gate C |
 | [WP08 Knowledge and memory](packages/WP08-knowledge-memory.md) | In progress | Live embedding and ranking evidence; WP09 integration; `experience` records (Q281); WP15 review; closure and Gate D |
-| [WP09 Extension manager](packages/WP09-extension-manager.md) | In progress — all five scope items delivered | Owner manual run on the real service (MVP item 7); real third-party execution, Git/registry fetching and SDKs; WP15 review; closure and Gate D |
+| [WP09 Extension manager](packages/WP09-extension-manager.md) | In progress — all five scope items delivered | real third-party execution, Git/registry fetching and SDKs; WP15 review; closure and Gate D |
 | [WP10 Telemetry and analytics](packages/WP10-telemetry-analytics.md) | In progress | Remaining event/trace instrumentation; Model Performance Registry; analytics aggregation; scheduled and automatic retention, deletion of non-event telemetry tables |
 | [WP11 Adaptive router](packages/WP11-adaptive-router.md) | Planned — brief drafted | Rule baseline, empirical scoring and benchmarks after WP03/06/07/10; per-task model recommendation (Round 24) |
 | [WP12 Interface](packages/WP12-interface.md) | In progress | Live Workbench binding remainder: diffs in the live view; live management-view binding and controls; live vault unlock/lock; manual accessibility, keyboard and zoom checks; packaged installers; interface levels and contextual surfacing (Round 28); closure and Gate D |
 | [WP13 Live UI and dashboards](packages/WP13-live-ui-dashboards.md) | In progress | Live streaming/replay UI, management views and dashboards beyond the accepted slices; closure and Gate D |
 | [WP14 Self-optimization](packages/WP14-self-optimization.md) | Planned — brief drafted | Proposals, regression detection, rollback; Suggest default |
 | [WP15 Integration and release](packages/WP15-integration-release.md) | In progress | Live MVP demonstration; end-to-end scenario suite; release contract and readiness matrix; independent security/architecture review; packaging, upgrade/restore; Hermes migration (Q135); disaster recovery and degraded modes (Q280) |
-| [WP16 Mobile companion](packages/WP16-mobile-companion.md) | Proposed — not implemented | Needs the WP02 passkey amendment and the versioned product API/event-stream contract |
+| [WP16 Mobile companion](packages/WP16-mobile-companion.md) | Proposed — not implemented | Needs the versioned product API/event-stream contract; its planned re-authentication steps are withdrawn (Round 32) |
 | [WP17 Activity office and achievements](packages/WP17-activity-office-achievements.md) | In progress — four fixture slices accepted | Live integration and Android parity; later slices proposed |
 
 WP12 also depends on WP10 (historical ETA) and WP13 (live binding).
@@ -63,7 +63,6 @@ Open items in the [MVP task list](mvp-task-list.md):
 
 - **4:** canary absence in model input is only observable with the loopback fixture.
 - **6:** diffs in the live view.
-- **7:** owner manual run of local extension management on the real service.
 - **9:** demonstration run with fresh smoke runs for both providers, comparison with an uninterrupted run, redacted trace and usage report.
 - **11:** fresh independent agent review, owner manual checks, documented acceptance.
 
@@ -73,7 +72,7 @@ Open items in the [MVP task list](mvp-task-list.md):
 2. **Gate C:** WP05, WP06 and WP07 remainders and closures.
 3. **Gate D:** WP08–WP11 closures, including WP12/WP13 live integration.
 4. **Gate E:** WP14 and WP15, including the independent reviews.
-5. **WP16/WP17:** WP16 after the passkey amendment and product API contract; WP17 live integration and Android parity.
+5. **WP16/WP17:** WP16 after the product API contract; WP17 live integration and Android parity.
 
 ## Decided, not implemented
 
@@ -86,6 +85,7 @@ Open items in the [MVP task list](mvp-task-list.md):
 | [Round 26](round-26-decisions.md) | Compression-compatibility detection | WP07; WP10/13 display |
 | [Round 28](round-28-decisions.md) | Interface levels, contextual surfacing, habit adaptation (study and visual round first) | WP12 |
 | [Round 31](round-31-decisions.md) | Pairing phones (QR) and worker nodes (8-character code); identity only, no remote execution; [QR pairing slice](packages/WP02-security-vault.md#next-slice--pair-a-phone-by-qr-code) proposed | WP02; WP05, WP12/13, WP16 |
+| [Round 32](round-32-decisions.md) | Owner's manual test: no re-authentication anywhere, durable device pairing, emergency-stop wording (implemented, [ADR 0172](adr/0172-remove-reauth-durable-device-sessions.md)) | WP02, WP12/13 |
 
 ## Highest risks
 

@@ -18,7 +18,7 @@ use impkeeper_runtime::{
     ToolJob, run_report,
 };
 use impkeeper_security::approvals::{
-    ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof, reject_model_authority,
+    ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_security::audit::AuditLog;
 use impkeeper_security::broker::{
@@ -342,7 +342,7 @@ pub fn run(scenario: Scenario) -> Result<Value, Box<dyn std::error::Error>> {
         };
         let id = store.submit(approved.clone(), None, true)?;
         let principal = reject_model_authority("owner")?;
-        let proof = ReauthProof::from_authenticated_session(
+        let proof = OwnerProof::from_authenticated_session(
             &principal,
             "fixture-session",
             clock_arc.now_unix_seconds(),

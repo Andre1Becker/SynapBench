@@ -1,5 +1,7 @@
 # Interface contract — live approvals, route scope, emergency stop and extensions
 
+**Interface contract 46 (2026-12-26, [ADR 0172](../adr/0172-remove-reauth-durable-device-sessions.md), product API 18):** the live view has no re-authentication form, state or route; clauses below that mention owner re-authentication, its secret or `fresh_reauth_required` are withdrawn. A paired browser connects by itself after a reload or in a new tab (`GET /api/v1/auth/session`), Connect with an empty token reuses the pairing, "Unpair device" revokes it after a confirmation, a service restart no longer ends the session, the release buttons read "Release emergency stop" and "Confirm release", and stop refusals name the emergency stop.
+
 Topic file of the [interface contract](interface-contracts.md). The [field table](interface-contracts.md) states the versions; history is in the [changelog](changelog/interface-contracts.md). Test coverage and golden captures are in the [verification inventory](../packages/evidence/WP12-interface-slices.md#interface-contract-verification-inventory).
 
 ## Live approval inbox and decision UI

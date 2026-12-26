@@ -61,7 +61,7 @@ function displayWith(snapshots: unknown[]) {
 describe('model quota display in the fixture shell', () => {
   it('renders the compact subscription chip in the task/session header and composer selector without any price', () => {
     render(<Shell fixture={fixture} />);
-    expect(UI_CONTRACT_VERSION).toBe(45);
+    expect(UI_CONTRACT_VERSION).toBe(46);
     const header = screen.getByTestId('session-model-header');
     expect(header.textContent).toContain('OpenAI Codex');
     expect(header.textContent).toContain('gpt-5-codex');

@@ -20,7 +20,7 @@ use support::loopback_provider::{Profile, refusals, route_file, start, start_rat
 const PASSPHRASE: &str = "fixture-tool-loop-passphrase";
 const SYNTHETIC_SECRET: &str = "synthetic-deepseek-api-secret-4b7e";
 const SERVER_OK_CHECKS: usize = 11;
-const CLIENT_OK_CHECKS: usize = 11;
+const CLIENT_OK_CHECKS: usize = 10;
 const STORE_FIELDS: [&str; 6] = [
     "vault_file",
     "vault_passphrase_file",
@@ -262,12 +262,8 @@ fn live_remote_scripts_prove_second_device_scenario_against_the_loopback_fixture
         .expect("enrollment token file")
         .trim()
         .to_string();
-    let reauth = fs::read_to_string(run_dir.join("owner.reauth"))
-        .expect("owner reauth file")
-        .trim()
-        .to_string();
-    assert!(token.len() >= 16 && reauth.len() >= 16);
-    let secrets = [token.clone(), reauth.clone()];
+    assert!(token.len() >= 16);
+    let secrets = [token.clone()];
     for (label, text) in [
         ("server stdout", &server_stdout),
         ("server stderr", &server_stderr),
@@ -284,7 +280,6 @@ fn live_remote_scripts_prove_second_device_scenario_against_the_loopback_fixture
         (run_dir.join("tls/lan-cert.pem"), 0o644),
         (run_dir.join("tls/lan-key.pem"), 0o600),
         (run_dir.join("enroll.token"), 0o600),
-        (run_dir.join("owner.reauth"), 0o600),
         (run_dir.join("endpoint.json"), 0o600),
         (run_dir.join("route.json"), 0o600),
     ] {
@@ -417,14 +412,10 @@ fn live_remote_client_fails_closed_when_the_enrollment_token_is_refused() {
         .expect("token file")
         .trim()
         .to_string();
-    let reauth = fs::read_to_string(run_dir.join("owner.reauth"))
-        .expect("reauth file")
-        .trim()
-        .to_string();
     assert_no_secret(
         "client output",
         &client_stderr,
-        &[token.clone(), reauth.clone()],
+        std::slice::from_ref(&token),
     );
 
     let status = server.wait_exit(Duration::from_secs(40));
@@ -437,7 +428,7 @@ fn live_remote_client_fails_closed_when_the_enrollment_token_is_refused() {
         server_stderr.contains("FAIL timed out"),
         "expected the server to fail closed on the missing checkpoint:\n{server_stderr}"
     );
-    assert_no_secret("server output", &server_stderr, &[token, reauth]);
+    assert_no_secret("server output", &server_stderr, &[token]);
     let seen = provider.finish();
     assert_eq!(seen.len(), 0, "no provider call without a submitted task");
 }

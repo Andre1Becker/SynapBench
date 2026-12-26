@@ -16,7 +16,7 @@ use impkeeper_extensions::approval::{
     lockfile_write_approval_binding, project_deletion_approval_binding, review_approval_binding,
 };
 use impkeeper_orchestrator::{ExtensionAuthority, extension_approval_scope};
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 
 use impkeeper_orchestrator::{
     ActivationState, CatalogFilter, ExtensionActivationRequest, ExtensionBlockRequest,
@@ -71,7 +71,7 @@ fn approved_extension_approval(binding: &ExtensionApprovalBinding) -> String {
     let scope = extension_approval_scope(binding);
     let id = store.submit(scope.clone(), None, false).expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
     store
         .approve(&id, &scope, "owner", Some(&proof))
         .expect("approve");
@@ -3070,7 +3070,7 @@ fn lockfile_write_and_rollback_approvals_are_bound_and_not_consumed() {
         |scope: &impkeeper_security::approvals::ApprovalScope, one_time: bool| -> String {
             let id = store.submit(scope.clone(), None, one_time).unwrap();
             let principal = reject_model_authority("owner").unwrap();
-            let proof = ReauthProof::from_authenticated_session(&principal, "test-session", NOW);
+            let proof = OwnerProof::from_authenticated_session(&principal, "test-session", NOW);
             store.approve(&id, scope, "owner", Some(&proof)).unwrap();
             id
         };

@@ -191,7 +191,7 @@ impkeeper serve --db <path> --project <id> --project-root <dir> --report <relati
   [--api-addr <socket-addr>] [--api-allowed-origin <origin>]...
   [--api-audit-db <path>] [--api-enrollment-token-file <path>]
   [--api-enrollment-token-store <path>]
-  [--api-owner-reauth-file <path>] [--api-write]
+  [--api-session-store <path>] [--api-write]
   [--api-tls-cert <path> --api-tls-key <path>]
   [--inject-quota-at-request <n>]
 ```

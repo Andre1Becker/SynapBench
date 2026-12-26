@@ -88,7 +88,7 @@ def main() -> None:
 
 def serve(run: Path, web: Path) -> None:
     (run / "project-a").mkdir()
-    for name, value in (("enroll", 32), ("reauth", 32)):
+    for name, value in (("enroll", 32),):
         file = run / name
         file.write_text(secrets.token_hex(value), encoding="ascii")
         file.chmod(0o600)
@@ -104,7 +104,6 @@ def serve(run: Path, web: Path) -> None:
         "--api-allowed-origin", "http://localhost:1",
         "--api-audit-db", str(run / "audit.db"),
         "--api-enrollment-token-file", str(run / "enroll"),
-        "--api-owner-reauth-file", str(run / "reauth"),
         "--api-ui-dir", str(web),
     ]  # fmt: skip
     service = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)

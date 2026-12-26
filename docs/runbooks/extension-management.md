@@ -41,18 +41,13 @@ Decide each request in the service inbox. Compare the scope hash with the comman
 ```bash
 curl -sS -H "Cookie: $COOKIE" "$BASE/api/v1/projects/project-a/approvals"
 
-curl -sS -X POST "$BASE/api/v1/auth/reauth" \
-  -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" \
-  -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
-  -d '{"password":"<owner-reauth-secret>"}'
-
 curl -sS -X POST "$BASE/api/v1/projects/project-a/approvals/<approval_id>/decision" \
   -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" \
   -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
   -d '{"decision":"approve","expected_scope_hash":"<scope_hash>"}'
 ```
 
-The re-authentication is valid for 120 seconds. The CLI cannot approve or deny.
+No re-authentication is needed. The CLI cannot approve or deny. A version revoked for the project is already refused at `review` and `request-approval` with `extension_scope_restricted: this extension version is revoked`.
 
 ## 4. Review, activate and load
 

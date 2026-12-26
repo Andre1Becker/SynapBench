@@ -16,5 +16,6 @@ pub mod remote;
 pub mod sandbox;
 pub mod scanner;
 pub mod secret_input;
+pub mod session_store;
 pub mod vault;
 pub mod web_ui;

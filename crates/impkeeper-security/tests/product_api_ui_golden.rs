@@ -41,7 +41,6 @@ const TASK: &str = "task-alpha";
 const NOW: i64 = 1_767_225_600;
 const ENROLL_TOKEN: &str = "golden-enrollment-token-0123456789";
 const WRITE_ENROLL_TOKEN: &str = "golden-write-enrollment-token-0123456789";
-const OWNER_REAUTH_SECRET: &str = "golden-owner-reauth-secret";
 const ORIGIN: &str = "http://127.0.0.1:4173";
 const GOLDEN_NAME: &str = "live-api-rust-golden.json";
 
@@ -249,9 +248,9 @@ fn start_product_server(
         clock,
         audit,
         Redactor::empty(),
-        "golden-owner-reauth-secret".into(),
         ENROLL_TOKEN.into(),
         product,
+        None,
         None,
     )
     .unwrap()
@@ -386,7 +385,7 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
     let product: Arc<dyn ProductDataSource> = Arc::new(StorageProductData::new(read_db));
     // Pending approvals in the project for the real inbox, decision and
     // route-scope pin-approval routes: one to approve, one to deny, one for a
-    // scope mismatch and a later before-reauth refusal, and one already past
+    // scope mismatch and and one already past
     // its expiry at the fixed fixture clock instant. The shared store is
     // durable over the fixture database, so the ADR 0160 watermark gate reads
     // the stop state from the same database and a contract-version-9 pin
@@ -446,7 +445,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         &[],
         RiskTier::R1Low,
     );
-    let mismatch_hash = mismatch_scope.request_hash();
     let mismatch_id = approval_store.submit(mismatch_scope.clone(), Some(NOW + 7200), false)?;
     let expired_scope = approval_scope(
         "task-alpha",
@@ -482,7 +480,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         Arc::clone(&clock_dyn),
         audit,
         Redactor::empty(),
-        OWNER_REAUTH_SECRET.into(),
         WRITE_ENROLL_TOKEN.into(),
         product,
         Some(control),
@@ -490,36 +487,11 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
             &approval_store,
         )))),
         None,
+        None,
     )?;
     let addr = server.address().expect("tcp address");
     let (cookie, csrf) = enroll_with_token(addr, WRITE_ENROLL_TOKEN);
     let submit_path = format!("/api/v1/projects/{PROJECT}/tasks");
-    let reauth_path = "/api/v1/auth/reauth";
-
-    let reauth_wrong = post_json(
-        addr,
-        reauth_path,
-        Some(&cookie),
-        Some(&csrf),
-        r#"{"password":"wrong-owner-secret"}"#,
-    );
-    assert_eq!(reauth_wrong.status, 401, "wrong reauth secret");
-    let submit_before_reauth = post_json(
-        addr,
-        &submit_path,
-        Some(&cookie),
-        Some(&csrf),
-        r#"{"task_id":"task-beta","goal":"submit before reauth"}"#,
-    );
-    assert_eq!(submit_before_reauth.status, 403, "submit before reauth");
-    let reauth_success = post_json(
-        addr,
-        reauth_path,
-        Some(&cookie),
-        Some(&csrf),
-        &format!(r#"{{"password":"{OWNER_REAUTH_SECRET}"}}"#),
-    );
-    assert_eq!(reauth_success.status, 200, "owner reauth");
     let submit_bad_csrf = post_json(
         addr,
         &submit_path,
@@ -905,49 +877,10 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         steer_too_many_invalid_body.status, 400,
         "steer too many invalid body"
     );
-    // A second enrolled session has no fresh reauthentication proof of its own.
-    let issued = post_json(
-        addr,
-        "/api/v1/admin/device-enrollments",
-        Some(&cookie),
-        Some(&csrf),
-        "",
-    );
-    assert_eq!(issued.status, 200, "issue enrollment token");
-    let issued_token = json_body(&issued)["enrollment_token"]
-        .as_str()
-        .expect("issued enrollment token")
-        .to_string();
-    let (second_cookie, second_csrf) = enroll_with_token(addr, &issued_token);
-    let control_before_reauth = post_json(
-        addr,
-        &control_path("task-gamma"),
-        Some(&second_cookie),
-        Some(&second_csrf),
-        r#"{"action":"resume","expected_version":5}"#,
-    );
-    assert_eq!(control_before_reauth.status, 403, "control before reauth");
-    let steer_before_reauth_body = json!({
-        "expected_version": steer_version + 1,
-        "from_step": steer_from_step,
-        "invalidated_steps": [],
-        "invalidated_approvals": [],
-        "note": "steer before reauth",
-    })
-    .to_string();
-    let steer_before_reauth = post_json(
-        addr,
-        &steer_path("task-omega"),
-        Some(&second_cookie),
-        Some(&second_csrf),
-        &steer_before_reauth_body,
-    );
-    assert_eq!(steer_before_reauth.status, 403, "steer before reauth");
     // Approval inbox and decision routes: list pending approvals, then capture
     // an invalid-query refusal, a scope mismatch, an expired pending approval,
     // an approval, a denial, a decided-approval transition refusal, an unknown
-    // approval, an invalid body and a second enrolled session without fresh
-    // reauthentication.
+    // approval and an invalid body.
     let approvals_path = format!("/api/v1/projects/{PROJECT}/approvals");
     let decision_path =
         |approval: &str| format!("/api/v1/projects/{PROJECT}/approvals/{approval}/decision");
@@ -1061,19 +994,8 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         approval_decision_not_found.status, 404,
         "approval decision not found"
     );
-    let approval_decision_before_reauth = post_json(
-        addr,
-        &decision_path(&mismatch_id),
-        Some(&second_cookie),
-        Some(&second_csrf),
-        &json!({ "decision": "approve", "expected_scope_hash": mismatch_hash }).to_string(),
-    );
-    assert_eq!(
-        approval_decision_before_reauth.status, 403,
-        "approval decision before reauth"
-    );
     // Route-scope and pin-approval routes: invalid body, a non-pin set with a
-    // listing, a second enrolled session without fresh reauthentication, a
+    // listing, a
     // non-pin clear, then the pin-change approval flow (required, pending,
     // identical reuse, invalid body, pending refusal, denied refusal, missing
     // approval, scope mismatch, approved set, consumed approval).
@@ -1132,17 +1054,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         route_scope_list_value["settings"].as_array().map(Vec::len),
         Some(1),
         "route-scope listing holds the set row"
-    );
-    let route_scope_before_reauth = post_json(
-        addr,
-        &route_scope_path,
-        Some(&second_cookie),
-        Some(&second_csrf),
-        &route_scope_set_body,
-    );
-    assert_eq!(
-        route_scope_before_reauth.status, 403,
-        "route-scope before reauth"
     );
     let route_scope_clear = post_json(
         addr,
@@ -1518,17 +1429,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         emergency_stop_get_invalid_query.status, 400,
         "emergency stop get invalid query"
     );
-    let emergency_stop_before_reauth = post_json(
-        addr,
-        "/api/v1/emergency-stop",
-        Some(&second_cookie),
-        Some(&second_csrf),
-        "{}",
-    );
-    assert_eq!(
-        emergency_stop_before_reauth.status, 403,
-        "emergency stop before reauth"
-    );
     let control_blocked = post_json(
         addr,
         &control_path(TASK),
@@ -1612,18 +1512,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         json!(false),
         "emergency stop get after release reports inactive"
     );
-    // ADR 0160: with the released stop's watermark still in force, approving
-    // the pre-stop pending approval created at the fixed clock instant is
-    // refused with the fixed `emergency_stop_authority` label; `deny` stays
-    // allowed with 200 and status denied (denial is not authority).
-    let decision_reauth = post_json(
-        addr,
-        "/api/v1/auth/reauth",
-        Some(&cookie),
-        Some(&csrf),
-        &json!({ "password": OWNER_REAUTH_SECRET }).to_string(),
-    );
-    assert_eq!(decision_reauth.status, 200, "decision reauth");
     let approval_decision_emergency_stop = post_json(
         addr,
         &decision_path(&stale_decision_id),
@@ -1665,7 +1553,7 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
     );
     assert_eq!(extensions_list.status, 200, "extensions list");
     let extensions_list_value = json_body(&extensions_list);
-    assert_eq!(extensions_list_value["contract_version"], 17);
+    assert_eq!(extensions_list_value["contract_version"], 18);
     assert_eq!(
         extensions_list_value["extensions"].as_array().map(Vec::len),
         Some(2),
@@ -1678,9 +1566,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
 
     server.shutdown();
     Ok(json!({
-        "reauth_success": response_record(&reauth_success),
-        "reauth_wrong_secret": response_record(&reauth_wrong),
-        "submit_before_reauth": response_record(&submit_before_reauth),
         "submit_bad_csrf": response_record(&submit_bad_csrf),
         "submit_invalid_body": response_record(&submit_invalid),
         "submit_missing_goal": response_record(&submit_missing_goal),
@@ -1697,13 +1582,11 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         "control_missing_checkpoint": response_record(&control_missing_checkpoint),
         "control_invalid_body": response_record(&control_invalid_body),
         "control_not_found": response_record(&control_not_found),
-        "control_before_reauth": response_record(&control_before_reauth),
         "control_blocked": response_record(&control_blocked),
         "emergency_stop_activate": response_record(&emergency_stop),
         "emergency_stop_activate_conflict": response_record(&emergency_stop_activate_conflict),
         "emergency_stop_get": response_record(&emergency_stop_get),
         "emergency_stop_get_invalid_query": response_record(&emergency_stop_get_invalid_query),
-        "emergency_stop_before_reauth": response_record(&emergency_stop_before_reauth),
         "emergency_stop_release_invalid_body": response_record(
             &emergency_stop_release_invalid_body,
         ),
@@ -1732,7 +1615,6 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
             &steer_invalid_approval_invalid_body,
         ),
         "steer_too_many_invalid_body": response_record(&steer_too_many_invalid_body),
-        "steer_before_reauth": response_record(&steer_before_reauth),
         "approvals_list": response_record(&approvals_list),
         "approvals_list_invalid_query": response_record(&approvals_list_invalid_query),
         "approval_decision_approve": response_record(&approval_decision_approve),
@@ -1742,12 +1624,10 @@ fn generate_write(clock: &Arc<FixedClock>) -> Result<Value, Box<dyn std::error::
         "approval_decision_expired": response_record(&approval_decision_expired),
         "approval_decision_not_found": response_record(&approval_decision_not_found),
         "approval_decision_invalid_body": response_record(&approval_decision_invalid_body),
-        "approval_decision_before_reauth": response_record(&approval_decision_before_reauth),
         "route_scope_list": response_record(&route_scope_list),
         "route_scope_set": response_record(&route_scope_set),
         "route_scope_clear": response_record(&route_scope_clear),
         "route_scope_invalid_body": response_record(&route_scope_invalid),
-        "route_scope_before_reauth": response_record(&route_scope_before_reauth),
         "route_scope_pin_required": response_record(&route_scope_pin_required),
         "route_scope_pin_approval": response_record(&route_scope_pin_approval),
         "route_scope_pin_approval_reuse": response_record(&route_scope_pin_approval_reuse),

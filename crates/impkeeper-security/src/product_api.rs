@@ -56,12 +56,12 @@ use serde_json::{Value, json};
 
 use crate::approvals::{
     Approval, ApprovalError, ApprovalOutcome, ApprovalScope, ApprovalStatus, ApprovalStore,
-    OwnerPrincipal, ReauthProof, created_at_is_stale,
+    OwnerPrincipal, OwnerProof, created_at_is_stale,
 };
 use crate::broker::Broker;
 use crate::policy::RiskTier;
 
-pub const PRODUCT_API_CONTRACT_VERSION: u32 = 17;
+pub const PRODUCT_API_CONTRACT_VERSION: u32 = 18;
 /// Bounded task listing cap; a larger project returns the first
 /// `PRODUCT_TASK_LIST_LIMIT` tasks in ascending `task_id` order with
 /// `truncated: true`.
@@ -100,7 +100,10 @@ pub const PRODUCT_ERROR_MISSING_CHECKPOINT: &str = "missing_checkpoint";
 pub const PRODUCT_ERROR_CONTROL_BLOCKED: &str = "control_blocked";
 /// Same fixed label as the trusted-host emergency-stop path (ADR 0162).
 pub const PRODUCT_ERROR_GRANT_REVOKE_FAILED: &str = "emergency_stop_grant_revoke_failed";
-pub const PRODUCT_ERROR_FRESH_REAUTH_REQUIRED: &str = "fresh_reauth_required";
+/// The global emergency stop is active, so the write is refused.
+pub const PRODUCT_ERROR_EMERGENCY_STOP_ACTIVE: &str = "emergency_stop_active";
+/// The task was halted by the stop and the release did not select it.
+pub const PRODUCT_ERROR_EMERGENCY_STOP_NOT_RELEASED: &str = "emergency_stop_not_released";
 pub const PRODUCT_ERROR_OWNER_REQUIRED: &str = "owner_required";
 pub const PRODUCT_ERROR_SCOPE_MISMATCH: &str = "scope_mismatch";
 pub const PRODUCT_ERROR_APPROVAL_EXPIRED: &str = "approval_expired";
@@ -114,7 +117,6 @@ pub const PRODUCT_ERROR_PIN_APPROVAL_DENIED: &str = "pin_approval_denied";
 pub const PRODUCT_ERROR_PIN_APPROVAL_EXPIRED: &str = "pin_approval_expired";
 pub const PRODUCT_ERROR_PIN_APPROVAL_CONSUMED: &str = "pin_approval_consumed";
 pub const PRODUCT_ERROR_PIN_APPROVAL_MISMATCH: &str = "pin_approval_mismatch";
-pub const PRODUCT_ERROR_PIN_APPROVAL_REAUTH: &str = "pin_approval_reauth";
 pub const PRODUCT_ERROR_PIN_APPROVAL_NOT_ONE_TIME: &str = "pin_approval_not_one_time";
 pub const PRODUCT_ERROR_PIN_APPROVAL_LIMIT: &str = "pin_approval_limit";
 
@@ -1082,6 +1084,8 @@ pub enum ProductControlError {
     InvalidTransition,
     MissingCheckpoint,
     Blocked,
+    EmergencyStopActive,
+    EmergencyStopNotReleased,
     InvalidBody,
     PinApprovalRequired,
     PinApprovalMissing,
@@ -1090,7 +1094,6 @@ pub enum ProductControlError {
     PinApprovalExpired,
     PinApprovalConsumed,
     PinApprovalMismatch,
-    PinApprovalReauth,
     PinApprovalNotOneTime,
     PinApprovalLimit,
     /// The emergency stop is committed but temporary broker grants could not
@@ -1111,6 +1114,8 @@ impl ProductControlError {
             Self::InvalidTransition => PRODUCT_ERROR_INVALID_TRANSITION,
             Self::MissingCheckpoint => PRODUCT_ERROR_MISSING_CHECKPOINT,
             Self::Blocked => PRODUCT_ERROR_CONTROL_BLOCKED,
+            Self::EmergencyStopActive => PRODUCT_ERROR_EMERGENCY_STOP_ACTIVE,
+            Self::EmergencyStopNotReleased => PRODUCT_ERROR_EMERGENCY_STOP_NOT_RELEASED,
             Self::InvalidBody => PRODUCT_ERROR_INVALID_BODY,
             Self::PinApprovalRequired => PRODUCT_ERROR_PIN_APPROVAL_REQUIRED,
             Self::PinApprovalMissing => PRODUCT_ERROR_PIN_APPROVAL_MISSING,
@@ -1119,7 +1124,6 @@ impl ProductControlError {
             Self::PinApprovalExpired => PRODUCT_ERROR_PIN_APPROVAL_EXPIRED,
             Self::PinApprovalConsumed => PRODUCT_ERROR_PIN_APPROVAL_CONSUMED,
             Self::PinApprovalMismatch => PRODUCT_ERROR_PIN_APPROVAL_MISMATCH,
-            Self::PinApprovalReauth => PRODUCT_ERROR_PIN_APPROVAL_REAUTH,
             Self::PinApprovalNotOneTime => PRODUCT_ERROR_PIN_APPROVAL_NOT_ONE_TIME,
             Self::PinApprovalLimit => PRODUCT_ERROR_PIN_APPROVAL_LIMIT,
             Self::GrantRevokeFailed => PRODUCT_ERROR_GRANT_REVOKE_FAILED,
@@ -1137,6 +1141,8 @@ impl ProductControlError {
             | Self::InvalidTransition
             | Self::MissingCheckpoint
             | Self::Blocked
+            | Self::EmergencyStopActive
+            | Self::EmergencyStopNotReleased
             | Self::PinApprovalRequired
             | Self::PinApprovalMissing
             | Self::PinApprovalPending
@@ -1144,7 +1150,6 @@ impl ProductControlError {
             | Self::PinApprovalExpired
             | Self::PinApprovalConsumed
             | Self::PinApprovalMismatch
-            | Self::PinApprovalReauth
             | Self::PinApprovalNotOneTime
             | Self::PinApprovalLimit => 409,
             Self::PinApprovalEmergencyStop => 409,
@@ -1668,9 +1673,9 @@ fn pin_approval_error(error: &ApprovalError) -> ProductControlError {
         ApprovalError::AlreadyConsumed => ProductControlError::PinApprovalConsumed,
         ApprovalError::Expired => ProductControlError::PinApprovalExpired,
         ApprovalError::MaterialChange => ProductControlError::PinApprovalMismatch,
-        ApprovalError::ReauthRequired => ProductControlError::PinApprovalReauth,
         ApprovalError::NotPending
         | ApprovalError::NotApproved
+        | ApprovalError::OwnerProofRequired
         | ApprovalError::ModelAuthorityDenied => ProductControlError::PinApprovalDenied,
         ApprovalError::LimitReached => ProductControlError::PinApprovalLimit,
         ApprovalError::EmergencyStop => ProductControlError::PinApprovalEmergencyStop,
@@ -1711,10 +1716,11 @@ fn map_control_error(error: StorageError) -> ProductControlError {
             "emergency_stop_selection"
             | "emergency_stop_selection_duplicate"
             | "emergency_stop_actor" => ProductControlError::InvalidBody,
-            // `emergency_stop_active`, `emergency_stop_not_released`,
             // `emergency_stop_already_active`, `emergency_stop_not_active`,
             // `emergency_stop_task_ineligible` and every other stop guard are
             // trusted-host refusals answered as `control_blocked`.
+            "emergency_stop_active" => ProductControlError::EmergencyStopActive,
+            "emergency_stop_not_released" => ProductControlError::EmergencyStopNotReleased,
             _ => ProductControlError::Blocked,
         },
         StorageError::Loop(_)
@@ -2074,7 +2080,6 @@ pub enum ProductApprovalError {
     /// ADR 0160: the approval was created at or before the current
     /// emergency-stop watermark; it is refused and left unchanged.
     EmergencyStopAuthority,
-    FreshReauthRequired,
     Limit,
     Unavailable,
 }
@@ -2087,7 +2092,6 @@ impl ProductApprovalError {
             Self::InvalidTransition => PRODUCT_ERROR_INVALID_TRANSITION,
             Self::Expired => PRODUCT_ERROR_APPROVAL_EXPIRED,
             Self::EmergencyStopAuthority => PRODUCT_ERROR_EMERGENCY_STOP_AUTHORITY,
-            Self::FreshReauthRequired => PRODUCT_ERROR_FRESH_REAUTH_REQUIRED,
             Self::Limit => PRODUCT_ERROR_PIN_APPROVAL_LIMIT,
             Self::Unavailable => PRODUCT_ERROR_SOURCE_UNAVAILABLE,
         }
@@ -2096,7 +2100,6 @@ impl ProductApprovalError {
     pub fn status(&self) -> u16 {
         match self {
             Self::NotFound => 404,
-            Self::FreshReauthRequired => 403,
             Self::ScopeMismatch | Self::InvalidTransition | Self::Expired | Self::Limit => 409,
             Self::EmergencyStopAuthority => 409,
             Self::Unavailable => 503,
@@ -2184,8 +2187,8 @@ impl ProductApproval {
 }
 
 /// Typed trusted-host input of one approval decision. The HTTP layer supplies
-/// the authenticated session's id and fresh reauthentication timestamp; the
-/// adapter derives the `ReauthProof` inside the security crate so model or
+/// the authenticated owner session's id and the decision time; the
+/// adapter derives the `OwnerProof` inside the security crate so model or
 /// tool input cannot fabricate authority.
 pub struct ProductApprovalDecisionRequest<'a> {
     pub project_id: &'a str,
@@ -2194,7 +2197,6 @@ pub struct ProductApprovalDecisionRequest<'a> {
     pub expected_scope_hash: &'a str,
     pub actor: &'a str,
     pub session_id: &'a str,
-    pub reauthenticated_at: i64,
 }
 
 /// Result of a contract-version-9 pin-change approval request: the approval
@@ -2271,7 +2273,8 @@ fn map_approval_error(error: ApprovalError) -> ProductApprovalError {
         }
         ApprovalError::Expired => ProductApprovalError::Expired,
         ApprovalError::MaterialChange => ProductApprovalError::ScopeMismatch,
-        ApprovalError::ReauthRequired => ProductApprovalError::FreshReauthRequired,
+        // The adapter always presents a proof for an approve decision.
+        ApprovalError::OwnerProofRequired => ProductApprovalError::Unavailable,
         ApprovalError::ModelAuthorityDenied
         | ApprovalError::SchemaMismatch
         | ApprovalError::RedactionFailed
@@ -2360,11 +2363,8 @@ impl ProductApprovalSource for ApprovalStoreSource {
         match request.decision {
             ProductApprovalDecision::Approve => {
                 let principal = OwnerPrincipal::owner();
-                let proof = ReauthProof::from_authenticated_session(
-                    &principal,
-                    request.session_id,
-                    request.reauthenticated_at,
-                );
+                let proof =
+                    OwnerProof::from_authenticated_session(&principal, request.session_id, now);
                 self.store
                     .approve(&approval.id, &approval.scope, request.actor, Some(&proof))
                     .map_err(map_approval_error)?;
@@ -2628,7 +2628,7 @@ mod tests {
             (ApprovalError::AlreadyConsumed, "pin_approval_consumed"),
             (ApprovalError::Expired, "pin_approval_expired"),
             (ApprovalError::MaterialChange, "pin_approval_mismatch"),
-            (ApprovalError::ReauthRequired, "pin_approval_reauth"),
+            (ApprovalError::OwnerProofRequired, "pin_approval_denied"),
             (ApprovalError::NotPending, "pin_approval_denied"),
             (ApprovalError::NotApproved, "pin_approval_denied"),
             (ApprovalError::ModelAuthorityDenied, "pin_approval_denied"),
@@ -2700,7 +2700,7 @@ mod tests {
         );
         let id = store.submit(expected.clone(), None, true).unwrap();
         let principal = OwnerPrincipal::owner();
-        let proof = ReauthProof::from_authenticated_session(&principal, "session-owner", 1000);
+        let proof = OwnerProof::from_authenticated_session(&principal, "session-owner", 1000);
         store
             .approve(&id, &expected, "owner", Some(&proof))
             .unwrap();
@@ -2873,7 +2873,7 @@ mod tests {
         // Withdrawal via the source is compare-and-set: an approved record is
         // never overwritten.
         let principal = OwnerPrincipal::owner();
-        let proof = ReauthProof::from_authenticated_session(&principal, "session-owner", 1000);
+        let proof = OwnerProof::from_authenticated_session(&principal, "session-owner", 1000);
         store
             .approve(&first.approval.approval_id, &scope, "owner", Some(&proof))
             .unwrap();

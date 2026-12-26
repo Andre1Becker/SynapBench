@@ -668,8 +668,8 @@ fn broker_route_completes_and_never_exposes_the_vault_secret() {
     let outcome = run_next_task(&mut orch, &req, file_job(&root), clock.clone(), &redactor)
         .expect("run task");
 
-    assert_eq!(RUNNER_CONTRACT_VERSION, 34);
-    assert_eq!(outcome.contract_version, 34);
+    assert_eq!(RUNNER_CONTRACT_VERSION, 35);
+    assert_eq!(outcome.contract_version, 35);
     assert_eq!(outcome.outcome, "completed");
     assert_eq!(outcome.reason, None);
     assert_eq!(outcome.answer.as_deref(), Some(ANSWER));
@@ -1397,7 +1397,7 @@ fn production_https_service_tick_completes_over_hostname_with_path_prefix() {
     .expect("serve tick");
     let received = server.join().expect("server thread");
     let outcome = tick.runner.expect("runner outcome");
-    assert_eq!(outcome.contract_version, 34);
+    assert_eq!(outcome.contract_version, 35);
     assert_eq!(outcome.outcome, "completed");
     assert_eq!(outcome.answer.as_deref(), Some(ANSWER));
     assert_eq!(outcome.provider_turns, 2);

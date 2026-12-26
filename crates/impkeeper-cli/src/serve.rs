@@ -26,6 +26,7 @@ use impkeeper_security::remote::{
     BindMode, RemoteConfig, TlsConfig, start_server_with_product_api,
     start_server_with_product_data,
 };
+use impkeeper_security::session_store::SessionStore;
 use impkeeper_security::web_ui::WebUiBundle;
 use impkeeper_storage::Database;
 use serde::Serialize;
@@ -131,9 +132,10 @@ pub struct ServeArgs {
     /// Optional durable SQLite enrollment-token store path (SHA-256-only token records).
     #[arg(long)]
     pub api_enrollment_token_store: Option<PathBuf>,
-    /// File holding the owner re-authentication secret.
+    /// Paired-device session store (mode 0600, hashed tokens only); defaults
+    /// to `<db>.sessions`.
     #[arg(long)]
-    pub api_owner_reauth_file: Option<PathBuf>,
+    pub api_session_store: Option<PathBuf>,
     /// Enable the write/control product API surface (requires the API flag group).
     #[arg(long)]
     pub api_write: bool,
@@ -184,7 +186,7 @@ struct ProductApiOptions {
     audit_db: PathBuf,
     enrollment_token: String,
     enrollment_token_store: Option<PathBuf>,
-    owner_reauth_secret: String,
+    session_store: PathBuf,
     write_enabled: bool,
     web_ui: Option<Arc<WebUiBundle>>,
 }
@@ -320,7 +322,7 @@ fn validate_product_api_args(
         || args.api_audit_db.is_some()
         || args.api_enrollment_token_file.is_some()
         || args.api_enrollment_token_store.is_some()
-        || args.api_owner_reauth_file.is_some()
+        || args.api_session_store.is_some()
         || args.api_write
         || args.api_tls_cert.is_some()
         || args.api_tls_key.is_some()
@@ -336,8 +338,7 @@ fn validate_product_api_args(
         (args.api_addr.is_some() || args.api_unix_socket.is_some() || args.api_reverse_proxy)
             && !args.api_allowed_origins.is_empty()
             && args.api_audit_db.is_some()
-            && args.api_enrollment_token_file.is_some()
-            && args.api_owner_reauth_file.is_some();
+            && args.api_enrollment_token_file.is_some();
     if !complete {
         return Err(invalid_api_input("api_flags"));
     }
@@ -435,7 +436,7 @@ fn validate_product_api_args(
             Some(args.db.as_path()),
             args.api_audit_db.as_deref(),
             args.api_enrollment_token_file.as_deref(),
-            args.api_owner_reauth_file.as_deref(),
+            args.api_session_store.as_deref(),
             args.stop_file.as_deref(),
             args.worker.as_deref(),
             args.api_tls_cert.as_deref(),
@@ -460,7 +461,7 @@ fn validate_product_api_args(
             Some(args.db.as_path()),
             args.api_audit_db.as_deref(),
             args.api_enrollment_token_file.as_deref(),
-            args.api_owner_reauth_file.as_deref(),
+            args.api_session_store.as_deref(),
             args.stop_file.as_deref(),
             args.worker.as_deref(),
         ];
@@ -494,12 +495,29 @@ fn validate_product_api_args(
             .unwrap_or_else(|| Path::new("")),
         "api_enrollment_token_file",
     )?;
-    let owner_reauth_secret = read_secret_file(
-        args.api_owner_reauth_file
-            .as_deref()
-            .unwrap_or_else(|| Path::new("")),
-        "api_owner_reauth_file",
-    )?;
+    let session_store = args.api_session_store.clone().unwrap_or_else(|| {
+        let mut path = args.db.clone().into_os_string();
+        path.push(".sessions");
+        path.into()
+    });
+    let session_others = [
+        Some(args.db.as_path()),
+        Some(audit_db.as_path()),
+        args.api_enrollment_token_file.as_deref(),
+        args.api_enrollment_token_store.as_deref(),
+        args.api_tls_cert.as_deref(),
+        args.api_tls_key.as_deref(),
+        args.api_unix_socket.as_deref(),
+        args.stop_file.as_deref(),
+    ];
+    if !validate_enrollment_token_store_path(&session_store)
+        || session_others
+            .into_iter()
+            .flatten()
+            .any(|other| same_path(&session_store, other))
+    {
+        return Err(invalid_api_input("api_session_store"));
+    }
     let web_ui = match &args.api_ui_dir {
         Some(dir) => Some(Arc::new(
             WebUiBundle::load(dir).map_err(|_| invalid_api_input("api_ui_dir"))?,
@@ -512,7 +530,7 @@ fn validate_product_api_args(
         audit_db,
         enrollment_token,
         enrollment_token_store: args.api_enrollment_token_store.clone(),
-        owner_reauth_secret,
+        session_store,
         write_enabled: args.api_write,
         web_ui,
     }))
@@ -562,7 +580,7 @@ fn validate_combined_paths(
         &args.api_audit_db,
         &args.api_enrollment_token_file,
         &args.api_enrollment_token_store,
-        &args.api_owner_reauth_file,
+        &args.api_session_store,
         &args.api_tls_cert,
         &args.api_tls_key,
         &args.api_unix_socket,
@@ -685,10 +703,7 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
         None => None,
     };
     let api_secret_values: Vec<String> = match &product_api {
-        Some(options) => vec![
-            options.enrollment_token.clone(),
-            options.owner_reauth_secret.clone(),
-        ],
+        Some(options) => vec![options.enrollment_token.clone()],
         None => Vec::new(),
     };
     let mut redaction_secrets = api_secret_values.clone();
@@ -707,7 +722,6 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
             let mut audit = AuditLog::open(&options.audit_db, clock.clone())
                 .map_err(|err| format!("product API audit log failed: {err}"))?;
             audit.deny_secret_value(options.enrollment_token.clone());
-            audit.deny_secret_value(options.owner_reauth_secret.clone());
             if let Some(passphrase) = &route_passphrase {
                 audit.deny_secret_value(passphrase.clone());
             }
@@ -844,6 +858,13 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
                 )?)),
                 None => None,
             };
+            let session_store = Some(Arc::new(
+                SessionStore::open(&options.session_store).map_err(
+                    |err| -> Box<dyn std::error::Error> {
+                        format!("product API session store failed: {err}").into()
+                    },
+                )?,
+            ));
             let server = if options.write_enabled {
                 let control_db = Database::open_migrated(&args.db, clock.as_ref(), &mut random)?;
                 let mut control =
@@ -860,7 +881,6 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
                     clock.clone(),
                     audit,
                     redactor.clone(),
-                    options.owner_reauth_secret.clone(),
                     options.enrollment_token.clone(),
                     product,
                     Some(control),
@@ -869,6 +889,7 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
                             as Arc<dyn ProductApprovalSource>
                     }),
                     enrollment_store,
+                    session_store,
                 )
             } else {
                 start_server_with_product_data(
@@ -876,10 +897,10 @@ pub fn serve_command(args: &ServeArgs) -> Result<ExitCode, Box<dyn std::error::E
                     clock.clone(),
                     audit,
                     redactor.clone(),
-                    options.owner_reauth_secret.clone(),
                     options.enrollment_token.clone(),
                     product,
                     enrollment_store,
+                    session_store,
                 )
             }
             .map_err(|err| format!("product API startup failed: {err}"))?;

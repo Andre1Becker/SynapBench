@@ -10,8 +10,8 @@ Procedure for reaching the `impkeeper serve` product API from a second device on
 - The service host firewall allows the second device's address/subnet to the chosen TLS port (example `sudo ufw allow from 172.18.0.0/16 to any port 8443 proto tcp`); without that rule ping can work while every TCP connection is dropped.
 - A built `impkeeper` binary with the `impkeeper-report-worker` binary beside it (or pass `--worker <path>`) and `curl` on the service host; `serve` resolves the report worker before it starts.
 - A prepared project root directory (for example a copy of `fixtures/mvp/project-a`) containing the bound report `reports/test-report.json` and the cited source files; `--project-root` must be an existing directory.
-- On the second device: `curl` and the copied certificate; sections 5–7 run there, sections 2–4 on the service host. For sections 6–7 the second device also needs the enrollment token value (for `X-Enrollment-Token`) and the owner re-authentication secret value (for `/api/v1/auth/reauth`): copy the files mode 0600 or enter the values at a prompt, and remove them after the run. Keep the session cookie, CSRF token and secrets in memory only.
-- Three secret files outside the repository: the one-time enrollment token file (generate it with `impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token`; 16–512 printable characters, mode 0600), the owner re-authentication secret (same length and character rules) and the TLS private key. Restrict them (for example `chmod 600`); keep them outside the repository. Optionally keep a durable token store (`--api-enrollment-token-store`, for example `~/.local/share/impkeeper/enroll-store.sqlite`, mode 0600) outside the repository; it stores only SHA-256 token hashes.
+- On the second device: `curl` and the copied certificate; sections 5–7 run there, sections 2–4 on the service host. For sections 6–7 the second device also needs the enrollment token value (for `X-Enrollment-Token`) once: copy the file mode 0600 or enter the value at a prompt, and remove it after the run. Keep the session cookie, CSRF token and token in memory only.
+- Secret files outside the repository: the one-time enrollment token file (generate it with `impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token`; 16–512 printable characters, mode 0600) and the TLS private key. Restrict them (for example `chmod 600`); keep them outside the repository. Optionally keep a durable token store (`--api-enrollment-token-store`, for example `~/.local/share/impkeeper/enroll-store.sqlite`, mode 0600) outside the repository; it stores only SHA-256 token hashes.
 - At least one allowed browser origin, for example `https://192.168.1.20:8443` for the browser shell or API client on the LAN.
 
 ## 2. Generate the certificate (service host, outside the repository)
@@ -43,8 +43,6 @@ An expired certificate is refused at service startup (`product API startup faile
 ```bash
 mkdir -p ~/.config/impkeeper ~/.local/share/impkeeper
 impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token
-printf '%s' '<owner-reauth-secret>' > ~/.config/impkeeper/owner.reauth
-chmod 600 ~/.config/impkeeper/owner.reauth
 ```
 
 `enrollment issue` prints `{"token_file":"...","issued":true}` and never the token value; the file is created mode 0600 and an existing path is refused. Retrieve the token for the `X-Enrollment-Token` header with `impkeeper enrollment show --token-file ~/.config/impkeeper/enroll.token` (prints `{"token_file":"...","enrollment_token":"..."}`). With `--api-enrollment-token-store` the service imports the bootstrap token only if its hash is unknown and records consumption atomically, so a consumed token stays invalid across restarts. To rotate the token after consumption or suspected leakage either stop the service, run `impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token` (atomic replacement, mode 0600) and start the service again, or on a running `--api-write` instance use the admin reissue route in section 5; a running service keeps its startup token file value until restarted.
@@ -64,13 +62,12 @@ impkeeper serve \
   --api-audit-db ~/.local/share/impkeeper/audit.db \
   --api-enrollment-token-file ~/.config/impkeeper/enroll.token \
   --api-enrollment-token-store ~/.local/share/impkeeper/enroll-store.sqlite \
-  --api-owner-reauth-file ~/.config/impkeeper/owner.reauth \
   --api-tls-cert ~/.config/impkeeper/tls/lan-cert.pem \
   --api-tls-key ~/.config/impkeeper/tls/lan-key.pem \
   --api-write
 ```
 
-`--api-write` reaches the accepted write/control routes, the approval inbox and decision routes, the fresh owner re-authentication route, session revocation and device-enrollment issuance used in sections 6 and 7; without it the instance is read-only over the same TLS boundary and those routes answer `403 {"error":"route_not_allowed"}`. Drop the stop-file flag only if you stop the service another way. The first stdout line is the ready line: `{"contract_version":32,"kind":"product_api_ready","address":"192.168.1.20:8443"}`; because the TLS pair is set, reach it with `https://`.
+`--api-write` reaches the accepted write/control routes, the approval inbox and decision routes, session revocation and device-enrollment issuance used in sections 6 and 7; without it the instance is read-only over the same TLS boundary and those routes answer `403 {"error":"route_not_allowed"}`. Drop the stop-file flag only if you stop the service another way. The first stdout line is the ready line: `{"contract_version":32,"kind":"product_api_ready","address":"192.168.1.20:8443"}`; because the TLS pair is set, reach it with `https://`.
 
 To use the live web UI from the second device (a [headless browser over LAN TLS](../packages/evidence/WP15-integration-release-slices.md#live-evidence--browser-on-the-second-device-2026-12-25) is recorded; `scripts/mvp/live-browser-remote.mjs` repeats it), add `--api-ui-dir <repository>/ui/dist/web` and open `https://192.168.1.20:8443/?live=1&project=project-a`; see [the live UI step of the MVP runbook](mvp-demo.md#3-start-stop-and-restart-the-headless-service).
 
@@ -97,7 +94,7 @@ curl --cacert ~/.config/impkeeper/lan-cert.pem \
   -H "Content-Length: 0"
 ```
 
-A successful enrollment returns `200` with `session_id`, `cookie_value` and `csrf_token`, and it is the only response that sets the `Set-Cookie` header (`HttpOnly; Secure; SameSite=Strict`); later authenticated responses never clear or replace the session cookie. Keep the cookie value and CSRF token in memory only; the enrollment token is consumed by the first enrollment and a second attempt returns `401`. Without `--api-write` there is no token-issuance route: to enroll another device, reissue the token file with `impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token` and restart the service with it. On a `--api-write` instance a newly enrolled owner session with fresh re-authentication can issue one more one-time token with `POST /api/v1/admin/device-enrollments` (body `{}`, headers `Cookie`, `Origin` and `X-CSRF-Token`), which returns `200 {"enrollment_token":"..."}` (CSPRNG `enroll-`-prefixed 71-character token) and is audited metadata-only as `enrollment_issued`. With a configured store the owner session can read the counts with `GET /api/v1/admin/device-enrollments` (`200 {"pending":n,"consumed":m,"revoked":k}`) and revoke every pending token while issuing a fresh one with `POST /api/v1/admin/device-enrollments/reissue` (body `{}`, fresh reauthentication within 120 s), audited as `enrollment_reissued`; no route returns a stored token value. Without the store the status route answers `503 {"error":"source_unavailable"}`, and the reissue route rotates the in-memory pending token.
+A successful enrollment returns `200` with `session_id`, `cookie_value` and `csrf_token`, and it is the only response that sets the `Set-Cookie` header (`HttpOnly; Secure; SameSite=Strict; Max-Age=34560000`); later authenticated responses never clear or replace the session cookie. Keep the cookie value and CSRF token in memory only; the enrollment token is consumed by the first enrollment and a second attempt returns `401`. Without `--api-write` there is no token-issuance route: to enroll another device, reissue the token file with `impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token` and restart the service with it. On a `--api-write` instance a newly enrolled owner session can issue one more one-time token with `POST /api/v1/admin/device-enrollments` (body `{}`, headers `Cookie`, `Origin` and `X-CSRF-Token`), which returns `200 {"enrollment_token":"..."}` (CSPRNG `enroll-`-prefixed 71-character token) and is audited metadata-only as `enrollment_issued`. With a configured store the owner session can read the counts with `GET /api/v1/admin/device-enrollments` (`200 {"pending":n,"consumed":m,"revoked":k}`) and revoke every pending token while issuing a fresh one with `POST /api/v1/admin/device-enrollments/reissue` (body `{}`), audited as `enrollment_reissued`; no route returns a stored token value. Without the store the status route answers `503 {"error":"source_unavailable"}`, and the reissue route rotates the in-memory pending token.
 
 ## 6. Log in, read and subscribe
 
@@ -112,15 +109,9 @@ curl --cacert ~/.config/impkeeper/lan-cert.pem \
   -H "Cookie: $COOKIE" https://192.168.1.20:8443/api/v1/projects/project-a/tasks
 ```
 
-To replay a task stream, submit a task first (requires `--api-write` and a fresh re-authentication):
+To replay a task stream, submit a task first (requires `--api-write`):
 
 ```bash
-curl --cacert ~/.config/impkeeper/lan-cert.pem -X POST \
-  -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
-  -H "Content-Type: application/json" \
-  -d '{"password":"<owner-reauth-secret>"}' \
-  https://192.168.1.20:8443/api/v1/auth/reauth
-
 curl --cacert ~/.config/impkeeper/lan-cert.pem -X POST \
   -H "Cookie: $COOKIE" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF" \
   -H "Content-Type: application/json" \
@@ -132,11 +123,11 @@ curl --cacert ~/.config/impkeeper/lan-cert.pem -N \
   "https://192.168.1.20:8443/api/v1/projects/project-a/tasks/task-1/events"
 ```
 
-The submission returns `201` with the nine-key task summary and records a `task_created` event; the required `goal` (1-512 characters, non-whitespace text, no Unicode Cc control characters or U+2028/U+2029 line/paragraph separators) is bound atomically to the task and its retained initial step-0 checkpoint at version 2, and its text stays out of responses, events and audit. A body without `goal`, with `null`, an empty or whitespace-only goal, an over-long goal, a control character or an unknown key returns `400 {"error":"invalid_body"}` with no task or checkpoint written. A submission carrying a valid `goal` is executed by the unchanged runner and needs a reachable provider route (`--base-url`). A legacy trusted-host goal-less stored task created directly through `Database::create_task` stays `queued` at version 1; the service loop reports non-fatal `busy` ticks with reason `goal_missing` without claiming or writing, so it never calls a provider, while its stored events remain replayable on the stream; that goal-less path is not reachable from the API. With `--api-write` the runner's one-time `read_test_report` approval stays pending until decided, so the task waits with wait reason `approval`: list it with `GET /api/v1/projects/project-a/approvals`, decide with `POST /api/v1/projects/project-a/approvals/<approval_id>/decision` and body `{"decision":"approve","expected_scope_hash":"<scope_hash>"}` inside the 120 s fresh-re-authentication window, then resume with `POST /api/v1/projects/project-a/tasks/task-1/control` and body `{"action":"resume","expected_version":<version>}`; the next tick completes the task with one report read. Starting the service with `--approve-read` approves the fresh pending request automatically instead. The event stream replays stored events with signed cursors, then follows live events until the session is revoked or the service shuts down. A malformed, tampered or future cursor answers `400 {"error":"invalid_cursor"}`, a cursor signed for another project or task answers `403 {"error":"cursor_binding_mismatch"}`; a cursor below the retention floor answers `409 {"error":"resync_required","min_seq":<floor>}` and an open stream emits an `event: resync` frame before closing.
+The submission returns `201` with the nine-key task summary and records a `task_created` event; the required `goal` (1-512 characters, non-whitespace text, no Unicode Cc control characters or U+2028/U+2029 line/paragraph separators) is bound atomically to the task and its retained initial step-0 checkpoint at version 2, and its text stays out of responses, events and audit. A body without `goal`, with `null`, an empty or whitespace-only goal, an over-long goal, a control character or an unknown key returns `400 {"error":"invalid_body"}` with no task or checkpoint written. A submission carrying a valid `goal` is executed by the unchanged runner and needs a reachable provider route (`--base-url`). A legacy trusted-host goal-less stored task created directly through `Database::create_task` stays `queued` at version 1; the service loop reports non-fatal `busy` ticks with reason `goal_missing` without claiming or writing, so it never calls a provider, while its stored events remain replayable on the stream; that goal-less path is not reachable from the API. With `--api-write` the runner's one-time `read_test_report` approval stays pending until decided, so the task waits with wait reason `approval`: list it with `GET /api/v1/projects/project-a/approvals`, decide with `POST /api/v1/projects/project-a/approvals/<approval_id>/decision` and body `{"decision":"approve","expected_scope_hash":"<scope_hash>"}`, then resume with `POST /api/v1/projects/project-a/tasks/task-1/control` and body `{"action":"resume","expected_version":<version>}`; the next tick completes the task with one report read. Starting the service with `--approve-read` approves the fresh pending request automatically instead. The event stream replays stored events with signed cursors, then follows live events until the session is revoked or the service shuts down. A malformed, tampered or future cursor answers `400 {"error":"invalid_cursor"}`, a cursor signed for another project or task answers `403 {"error":"cursor_binding_mismatch"}`; a cursor below the retention floor answers `409 {"error":"resync_required","min_seq":<floor>}` and an open stream emits an `event: resync` frame before closing.
 
 ## 7. Revoke the session and verify the refusals
 
-Within the fresh re-authentication window (120 s):
+With the same session:
 
 ```bash
 curl --cacert ~/.config/impkeeper/lan-cert.pem -X POST \
@@ -152,8 +143,17 @@ Expected results:
 - The revoked cookie is refused with `401` on the next request and a second stream subscription.
 - A request without a session cookie (anonymous) is refused with `401`.
 - A plaintext `http://` request to the TLS port receives a TLS alert and no HTTP response or data.
-- A token or re-authentication secret never appears in the service database, audit database or stdout/stderr bytes.
+- A token never appears in the service database, audit database or stdout/stderr bytes.
 
 ## 8. Record the evidence
 
-Record the second-device demonstration separately from fixtures: device, LAN address, certificate fingerprint and validity window, service invocation (without secret values), ready line, enrollment result, framed replay output, revocation closure and each refusal. Stop the service through the stop file (`touch ~/.config/impkeeper/service.stop`, the `--stop-file` path of the invocation above) and record the summary line (`contract_version` `34`). Do not commit the certificate, private key or secret files.
+Record the second-device demonstration separately from fixtures: device, LAN address, certificate fingerprint and validity window, service invocation (without secret values), ready line, enrollment result, framed replay output, revocation closure and each refusal. Stop the service through the stop file (`touch ~/.config/impkeeper/service.stop`, the `--stop-file` path of the invocation above) and record the summary line (`contract_version` `35`). Do not commit the certificate, private key or secret files.
+
+## Paired devices
+
+A paired device stays valid across restarts until it is revoked or unused for 30 days. The store (`--api-session-store`, default `<db>.sessions`, mode 0600) keeps only token hashes. A second device can revoke it over the API or in the web UI; on the service host, also while the service runs:
+
+```bash
+impkeeper enrollment devices --session-store <db>.sessions
+impkeeper enrollment revoke --session-store <db>.sessions --session <session_id>
+```

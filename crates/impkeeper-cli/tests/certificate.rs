@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::pem::PemObject;
 use serde_json::Value;
 
-const OWNER_REAUTH: &str = "owner-reauth-2b8d4f6a90";
 const ENROLL_TOKEN: &str = "enroll-token-7f3c9a2e51";
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
@@ -336,12 +335,12 @@ impl ServeProcess {
         self.lines.push(ready_line.clone());
         assert!(
             ready_line.starts_with(
-                "{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""
+                "{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""
             ),
             "ready line shape and key order: {ready_line}"
         );
         let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
-        assert_eq!(ready["contract_version"], 34);
+        assert_eq!(ready["contract_version"], 35);
         assert_eq!(ready["kind"], "product_api_ready");
         ready["address"]
             .as_str()
@@ -448,8 +447,6 @@ fn cli_certificate_generate_pair_serves_real_lan_tls_api() {
 
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -483,8 +480,6 @@ fn cli_certificate_generate_pair_serves_real_lan_tls_api() {
         audit_db.display().to_string(),
         "--api-enrollment-token-file".into(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".into(),
-        reauth_file.display().to_string(),
         "--api-tls-cert".into(),
         cert_path.display().to_string(),
         "--api-tls-key".into(),
@@ -545,20 +540,18 @@ fn cli_certificate_generate_pair_serves_real_lan_tls_api() {
     let (status, body) = tls_roundtrip(addr, std::sync::Arc::clone(&config), &list_request);
     assert_eq!(status, 200, "tls task list failed: {body}");
     let list: Value = serde_json::from_str(&body).expect("task list JSON");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], "project-a");
 
     fs::write(&stop_file, "").expect("stop file");
     let (code, stderr, lines) = process.stop();
     assert_eq!(code, 0, "serve stop failed: {stderr}");
     assert!(
-        !stderr.contains(ENROLL_TOKEN) && !stderr.contains(OWNER_REAUTH),
+        !stderr.contains(ENROLL_TOKEN),
         "secrets leaked to stderr: {stderr}"
     );
     assert!(
-        lines
-            .iter()
-            .all(|line| !line.contains(ENROLL_TOKEN) && !line.contains(OWNER_REAUTH)),
+        lines.iter().all(|line| !line.contains(ENROLL_TOKEN)),
         "secrets leaked to stdout"
     );
 }

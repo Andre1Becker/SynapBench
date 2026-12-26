@@ -496,7 +496,7 @@ const security: SecurityReadModel = {
       action: 'auth_success',
       outcome: 'allowed',
       actor: 'owner',
-      target: '/api/v1/auth/reauth',
+      target: '/api/v1/auth/enroll',
       created_at: BASE_TIME + 100,
     },
     {
@@ -1759,7 +1759,7 @@ export const fixture: ShellFixture = {
       },
     ],
     quotaUsage: {
-      contract_version: 17,
+      contract_version: 18,
       project_id: PROJECT_ID,
       snapshots: [
         {

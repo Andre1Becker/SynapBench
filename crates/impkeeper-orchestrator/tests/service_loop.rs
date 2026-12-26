@@ -18,7 +18,7 @@ use impkeeper_orchestrator::{CheckpointDraft, Orchestrator, TaskRevalidation};
 use impkeeper_providers::fixture_server::{FixtureResponse, FixtureServer};
 use impkeeper_runtime::{MAX_REPORT_BYTES, ToolContext, ToolJob};
 use impkeeper_security::approvals::{
-    Approval, ApprovalOutcome, ApprovalStatus, ApprovalStore, ReauthProof, reject_model_authority,
+    Approval, ApprovalOutcome, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_storage::{EmergencyTaskRef, JournalState, ReplayOutcome, Task, WaitRequest};
 use serde_json::{Value, json};
@@ -2473,7 +2473,7 @@ fn shared_approval_store_reuses_the_scope_record_and_consumes_one_decision() {
     // Owner approval on the shared record is consumed exactly once on resume.
     let scope = pending[0].scope.clone();
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "test-owner", 1_000);
+    let proof = OwnerProof::from_authenticated_session(&principal, "test-owner", 1_000);
     store
         .approve(&approval_id, &scope, "owner", Some(&proof))
         .expect("approve");

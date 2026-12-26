@@ -1295,7 +1295,7 @@ fn cli_only_seeding_runs_provider_route_to_cited_answer() {
         out.stderr
     );
     let value = out.json();
-    assert_eq!(value["contract_version"], 34);
+    assert_eq!(value["contract_version"], 35);
     assert_eq!(value["outcome"], "completed");
     assert_eq!(value["answer"], ANSWER);
     assert_eq!(value["provider_turns"], 2);

@@ -3924,6 +3924,30 @@ impl Database {
         Ok(record)
     }
 
+    /// Whether this project-scoped install is revoked for the calling project.
+    pub fn extension_project_revoked(
+        &self,
+        project_id: &str,
+        extension_id: &str,
+        version: &str,
+    ) -> Result<bool, StorageError> {
+        require_extension_schema(&self.conn)?;
+        validate_project(project_id)?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM extension_activations a
+                 JOIN extension_installs i ON i.install_seq = a.install_seq
+                 WHERE a.project_id = ?1 AND a.scope_kind = 'project' AND a.state = 'revoked'
+                   AND i.install_scope = 'project' AND i.project_id = ?1
+                   AND i.extension_id = ?2 AND i.version = ?3",
+                params![project_id, extension_id, version],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Bounded listing (1..=256) of the calling project's activation rows.
     pub fn list_extension_activations(
         &self,

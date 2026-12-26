@@ -554,7 +554,7 @@ fn run_provider_route_completes_with_broker_credentials_over_tls() {
         out.stdout, out.stderr
     );
     let value = out.json();
-    assert_eq!(value["contract_version"], 34);
+    assert_eq!(value["contract_version"], 35);
     assert_eq!(value["project_id"], PROJECT);
     assert_eq!(value["task_id"], TASK);
     assert_eq!(value["outcome"], "completed");
@@ -890,12 +890,12 @@ fn serve_provider_route_completes_seeded_task_in_one_tick() {
     assert_eq!(lines.len(), 2, "one tick and one summary line: {lines:?}");
     let tick: Value = serde_json::from_str(lines[0]).expect("tick json");
     let summary: Value = serde_json::from_str(lines[1]).expect("summary json");
-    assert_eq!(tick["contract_version"], 34);
+    assert_eq!(tick["contract_version"], 35);
     assert_eq!(tick["kind"], "ran");
-    assert_eq!(tick["runner"]["contract_version"], 34);
+    assert_eq!(tick["runner"]["contract_version"], 35);
     assert_eq!(tick["runner"]["outcome"], "completed");
     assert_eq!(tick["runner"]["answer"], ANSWER);
-    assert_eq!(summary["contract_version"], 34);
+    assert_eq!(summary["contract_version"], 35);
     assert_eq!(summary["stop_reason"], "tick_limit");
     assert_eq!(summary["ticks"], 1);
     assert_eq!(summary["completed"], 1);
@@ -1029,9 +1029,7 @@ fn serve_provider_route_refuses_invalid_inputs_before_store_open() {
 
     // Product-API path collision with a route store is refused before any open.
     let token_file = dir.path().join("api-enrollment.txt");
-    let reauth_file = dir.path().join("api-reauth.txt");
     fs::write(&token_file, "api-enrollment-token-123456").unwrap();
-    fs::write(&reauth_file, "api-owner-reauth-secret-123456").unwrap();
     let mut collided = base(Some(&fixture.route_file), "cli-serve");
     collided.extend([
         "--api-addr".to_string(),
@@ -1042,8 +1040,6 @@ fn serve_provider_route_refuses_invalid_inputs_before_store_open() {
         fixture.broker_audit_db.display().to_string(),
         "--api-enrollment-token-file".to_string(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".to_string(),
-        reauth_file.display().to_string(),
         "--api-write".to_string(),
     ]);
     assert_refused(&cli(&collided), "invalid service input: provider_route");
@@ -1065,8 +1061,6 @@ fn serve_provider_route_refuses_invalid_inputs_before_store_open() {
         socket_dir.join("api-audit.db").display().to_string(),
         "--api-enrollment-token-file".to_string(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".to_string(),
-        reauth_file.display().to_string(),
     ]);
     assert_refused(
         &cli(&collided_socket),
@@ -1126,13 +1120,13 @@ fn serve_provider_route_consent_missing_and_declined_fail_without_http() {
         assert_eq!(lines.len(), 2, "one tick and one summary: {lines:?}");
         let tick: Value = serde_json::from_str(lines[0]).unwrap();
         let summary: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(tick["contract_version"], 34);
+        assert_eq!(tick["contract_version"], 35);
         assert_eq!(tick["kind"], "ran");
-        assert_eq!(tick["runner"]["contract_version"], 34);
+        assert_eq!(tick["runner"]["contract_version"], 35);
         assert_eq!(tick["runner"]["outcome"], "failed");
         assert_eq!(tick["runner"]["reason"], "consent_required");
         assert_eq!(tick["runner"]["provider_turns"], 1);
-        assert_eq!(summary["contract_version"], 34);
+        assert_eq!(summary["contract_version"], 35);
         assert_eq!(summary["stop_reason"], "tick_limit");
         assert_eq!(summary["failed"], 1);
         let grants = GrantStore::open(&fixture.grant_store_file)
@@ -1159,10 +1153,8 @@ fn serve_provider_route_with_api_write_shares_approvals_and_completes_task() {
         Some(false),
     );
     let token_file = dir.path().join("api-enrollment.txt");
-    let reauth_file = dir.path().join("api-reauth.txt");
     let api_audit_db = dir.path().join("api-audit.sqlite");
     fs::write(&token_file, "api-enrollment-token-123456").unwrap();
-    fs::write(&reauth_file, "api-owner-reauth-secret-123456").unwrap();
     let args = vec![
         "serve".to_string(),
         "--db".into(),
@@ -1192,8 +1184,6 @@ fn serve_provider_route_with_api_write_shares_approvals_and_completes_task() {
         api_audit_db.display().to_string(),
         "--api-enrollment-token-file".into(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".into(),
-        reauth_file.display().to_string(),
         "--api-write".into(),
     ];
     let out = cli(&args);
@@ -1212,14 +1202,14 @@ fn serve_provider_route_with_api_write_shares_approvals_and_completes_task() {
     let ready: Value = serde_json::from_str(lines[0]).unwrap();
     let tick: Value = serde_json::from_str(lines[1]).unwrap();
     let summary: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     assert_eq!(ready["kind"], "product_api_ready");
     assert!(ready["address"].as_str().unwrap().starts_with("127.0.0.1:"));
-    assert_eq!(tick["contract_version"], 34);
+    assert_eq!(tick["contract_version"], 35);
     assert_eq!(tick["kind"], "ran");
     assert_eq!(tick["runner"]["outcome"], "completed");
     assert_eq!(tick["runner"]["answer"], ANSWER);
-    assert_eq!(summary["contract_version"], 34);
+    assert_eq!(summary["contract_version"], 35);
     assert_eq!(summary["stop_reason"], "tick_limit");
     assert_eq!(summary["completed"], 1);
     assert_eq!(requests.len(), 2);
@@ -1234,19 +1224,17 @@ fn serve_provider_route_with_api_write_shares_approvals_and_completes_task() {
             let candidate = format!("{}{}", path.display(), suffix);
             if let Ok(bytes) = fs::read(&candidate) {
                 assert_secret_absent(&format!("{label} {candidate}"), &bytes);
-                for secret in [
+                assert_value_absent(
+                    &format!("{label} {candidate}"),
+                    &bytes,
                     "api-enrollment-token-123456",
-                    "api-owner-reauth-secret-123456",
-                ] {
-                    assert_value_absent(&format!("{label} {candidate}"), &bytes, secret);
-                }
+                );
             }
         }
     }
 }
 
 const API_ENROLL_TOKEN: &str = "stop-enrollment-token-123456";
-const API_REAUTH: &str = "stop-owner-reauth-secret-123456";
 const API_ORIGIN: &str = "https://console.example.test";
 const GRANT_STORE_CANARY: &str = "WP02_GRANT_STORE_CANARY_7d31";
 
@@ -1267,9 +1255,7 @@ impl Drop for ApiServe {
 impl ApiServe {
     fn start(dir: &Path, route: &Path, stop_file: &Path, api_audit_db: &Path, write: bool) -> Self {
         let token_file = dir.join("api-enrollment.txt");
-        let reauth_file = dir.join("api-reauth.txt");
         fs::write(&token_file, API_ENROLL_TOKEN).expect("token file");
-        fs::write(&reauth_file, API_REAUTH).expect("reauth file");
         let root = project_root(dir);
         let mut command = Command::new(env!("CARGO_BIN_EXE_impkeeper"));
         command
@@ -1291,8 +1277,6 @@ impl ApiServe {
             .arg(api_audit_db)
             .arg("--api-enrollment-token-file")
             .arg(token_file)
-            .arg("--api-owner-reauth-file")
-            .arg(reauth_file)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if write {
@@ -1567,14 +1551,7 @@ fn serve_product_api_emergency_stop_revokes_temporary_broker_grants() {
         &api_audit_db,
         true,
     );
-    let session = serve.enroll();
-    let (status, body) = serve.request(
-        "POST",
-        "/api/v1/auth/reauth",
-        &session,
-        &format!(r#"{{"password":"{API_REAUTH}"}}"#),
-    );
-    assert_eq!(status, 200, "reauth: {body}");
+    // The pairing made on the first instance stays valid; no new token.
     let (status, first) = serve.request("POST", "/api/v1/emergency-stop", &session, "{}");
     assert_eq!(status, 200, "activate: {first}");
     let state: Value = serde_json::from_str(&first).expect("state JSON");
@@ -1785,13 +1762,6 @@ fn serve_product_api_emergency_stop_release_checks_grant_revocation() {
         true,
     );
     let session = serve.enroll();
-    let (status, body) = serve.request(
-        "POST",
-        "/api/v1/auth/reauth",
-        &session,
-        &format!(r#"{{"password":"{API_REAUTH}"}}"#),
-    );
-    assert_eq!(status, 200, "reauth: {body}");
 
     let raw = rusqlite::Connection::open(&fixture.grant_store_file).expect("open grant store");
     raw.execute_batch(

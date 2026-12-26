@@ -7,17 +7,15 @@ Procedure for exposing the `impkeeper serve` product API over the two remaining 
 ## 1. Common prerequisites
 
 - A built `impkeeper` binary with the `impkeeper-report-worker` binary beside it (or `--worker <path>`), a prepared project root (for example a copy of `fixtures/mvp/project-a`) and at least one allowed browser origin.
-- Two secret files outside the repository: the one-time enrollment token file (generate with `impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token`) and the owner re-authentication secret (16-512 printable characters each, mode 600).
+- A secret file outside the repository: the one-time enrollment token file (generate with `impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token`; 16-512 printable characters, mode 600). A device paired with it stays valid until revoked or unused for 30 days (`--api-session-store`, default `<db>.sessions`).
 - Exactly one transport is selected per invocation: the plain loopback default (`--api-addr`), the LAN TLS pair (`--api-tls-cert`/`--api-tls-key`), `--api-unix-socket <PATH>` or `--api-reverse-proxy` with `--api-trusted-proxy <IP>` and `--api-allowed-host <HOST>`. Mixing transports is refused before the database is opened as `invalid service input: api_mode`. Without `--api-write` the instance is read-only and every write/control route answers `403 {"error":"route_not_allowed"}`.
 
 ```bash
 mkdir -p ~/.config/impkeeper ~/.local/share/impkeeper
 impkeeper enrollment issue --token-file ~/.config/impkeeper/enroll.token
-printf '%s' '<owner-reauth-secret>' > ~/.config/impkeeper/owner.reauth
-chmod 600 ~/.config/impkeeper/owner.reauth
 ```
 
-`enrollment issue` creates the token file mode 0600 and prints only `token_file` and `issued`; retrieve it for the `X-Enrollment-Token` header with `impkeeper enrollment show --token-file ~/.config/impkeeper/enroll.token` (prints `enrollment_token`). Rotate it while the service is stopped with `impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token`, then start the service again (a running service keeps its startup token; a running `--api-write` instance offers the admin enrollment routes below). Optionally add `--api-enrollment-token-store ~/.local/share/impkeeper/enroll-store.sqlite` to a `--api-write` invocation: the durable store keeps only SHA-256 token hashes across restarts, and the admin routes `GET /api/v1/admin/device-enrollments` (owner session, counts only) and `POST /api/v1/admin/device-enrollments/reissue` (owner with fresh reauthentication, body `{}`) report the token counts and revoke pending tokens while issuing one fresh one; without the flag the accepted in-memory behavior is unchanged and the status route answers `503 {"error":"source_unavailable"}`.
+`enrollment issue` creates the token file mode 0600 and prints only `token_file` and `issued`; retrieve it for the `X-Enrollment-Token` header with `impkeeper enrollment show --token-file ~/.config/impkeeper/enroll.token` (prints `enrollment_token`). Rotate it while the service is stopped with `impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token`, then start the service again (a running service keeps its startup token; a running `--api-write` instance offers the admin enrollment routes below). Optionally add `--api-enrollment-token-store ~/.local/share/impkeeper/enroll-store.sqlite` to a `--api-write` invocation: the durable store keeps only SHA-256 token hashes across restarts, and the admin routes `GET /api/v1/admin/device-enrollments` (owner session, counts only) and `POST /api/v1/admin/device-enrollments/reissue` (owner, body `{}`) report the token counts and revoke pending tokens while issuing one fresh one; without the flag the accepted in-memory behavior is unchanged and the status route answers `503 {"error":"source_unavailable"}`.
 
 ## 2. Unix-socket mode
 
@@ -33,7 +31,6 @@ impkeeper serve \
   --api-allowed-origin http://localhost:5173 \
   --api-audit-db ~/.local/share/impkeeper/audit.db \
   --api-enrollment-token-file ~/.config/impkeeper/enroll.token \
-  --api-owner-reauth-file ~/.config/impkeeper/owner.reauth \
   --api-unix-socket ~/.local/share/impkeeper/api.sock
 ```
 
@@ -75,7 +72,6 @@ impkeeper serve \
   --api-allowed-origin https://impkeeper.example \
   --api-audit-db ~/.local/share/impkeeper/audit.db \
   --api-enrollment-token-file ~/.config/impkeeper/enroll.token \
-  --api-owner-reauth-file ~/.config/impkeeper/owner.reauth \
   --api-reverse-proxy \
   --api-trusted-proxy 127.0.0.1 \
   --api-allowed-host impkeeper.example

@@ -12,8 +12,7 @@ use impkeeper_runtime::browser::{
     run_browser,
 };
 use impkeeper_security::approvals::{
-    ApprovalError, ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof,
-    reject_model_authority,
+    ApprovalError, ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_security::audit::AuditLog;
 use impkeeper_security::broker::{
@@ -567,7 +566,7 @@ fn upload_setup(
     };
     let approval_id = store.submit(scope.clone(), None, true)?;
     let principal = reject_model_authority("owner")?;
-    let proof = ReauthProof::from_authenticated_session(
+    let proof = OwnerProof::from_authenticated_session(
         &principal,
         "fixture-session",
         fixed.now_unix_seconds(),

@@ -187,7 +187,7 @@ fn cli_run_completes_task_persists_evidence_and_second_run_finds_no_task() {
         out.stdout, out.stderr
     );
     assert_outcome_keys(&out.stdout, &out.json);
-    assert_eq!(out.json["contract_version"], 34);
+    assert_eq!(out.json["contract_version"], 35);
     assert_eq!(out.json["project_id"], PROJECT);
     assert_eq!(out.json["task_id"], TASK);
     assert_eq!(out.json["outcome"], "completed");
@@ -617,7 +617,7 @@ fn cli_run_restart_after_kill_resumes_without_a_second_report_read() {
         out.stdout, out.stderr
     );
     assert_outcome_keys(&out.stdout, &out.json);
-    assert_eq!(out.json["contract_version"], 34);
+    assert_eq!(out.json["contract_version"], 35);
     assert_eq!(out.json["outcome"], "completed");
     assert_eq!(out.json["status"], "completed");
     assert_eq!(out.json["reason"], Value::Null);

@@ -6,36 +6,33 @@
 #   second device:      SERVER=https://<lan-ip>:8443 \
 #                       CACERT=~/.config/impkeeper/lan-cert.pem \
 #                       TOKEN_FILE=~/.config/impkeeper/enroll.token \
-#                       REAUTH_FILE=~/.config/impkeeper/owner.reauth \
 #                       bash live-remote-client.sh
 #
 # The client never reads a secret from the command line and never prints a
-# token, cookie, CSRF value, owner reauth secret or provider secret: the
-# enrollment token, owner reauth secret and certificate are read from files
-# and kept in memory only. It makes no direct provider call itself: the one
+# token, cookie, CSRF value or provider secret: the enrollment token and the
+# certificate are read from files and kept in memory only. It makes no direct provider call itself: the one
 # task it submits and approves is executed by the service started by
 # scripts/mvp/live-remote.sh on the route's primary provider (the three
 # requests stated in that script's header: tool-call turn at the approval
 # wait, tool-call turn after approval and the citation turn; no failover or
 # paid fallback request). It enrolls
-# with the one-time token file, re-authenticates as owner, submits one task
+# with the one-time token file, submits one task
 # with its required goal, streams the task events until the approval-waiting
 # checkpoint and disconnects, decides the exact-scope read approval (the
-# task resumes by itself), waits for the service restart (old session refused,
-# service healthy again), re-enrolls with the token file and reconnects the
+# task resumes by itself), waits for the service restart, keeps its session
+# (CSRF token recovered without a new enrollment token) and reconnects the
 # event stream with the saved signed cursor, checks the replayed events have
 # no gaps or duplicates and reach completed, checks the foreign-project
 # refusal, revokes the session and checks the revoked and anonymous refusals.
 #
 # Checks (printed as ok/FAIL on stderr; exit non-zero on any FAIL):
 # - enrollment with the one-time token file succeeds (secure session cookie + CSRF token);
-# - owner reauthentication succeeds;
 # - task submission with the required goal succeeds (queued at version 2);
 # - the event stream replays task_created and the approval-waiting checkpoint with a signed cursor;
 # - the owner approval decision of the exact scope hash succeeds;
 # - the approved task resumes without a resume control;
-# - the restart is observed (old session refused, service healthy again) and
-#   the token file re-enrolls a second session;
+# - the restart is observed and the paired session stays valid without a new
+#   enrollment token;
 # - reconnecting with the saved signed cursor replays the remaining events with
 #   no lost or duplicate events and reaches completed;
 # - foreign project B is refused with 403 on the task read and the event stream;
@@ -61,7 +58,7 @@ import urllib.parse
 DEFAULT_GOAL = (
     "Read the saved test report and state which test failed and at which file and line."
 )
-CONTRACT_VERSION = 17
+CONTRACT_VERSION = 18
 TIMEOUT = float(sys.argv[1])
 
 
@@ -100,7 +97,6 @@ server_url = os.environ.get("SERVER") or endpoint.get("server_url")
 origin = os.environ.get("ORIGIN") or endpoint.get("origin") or server_url
 cacert = os.environ.get("CACERT") or endpoint.get("ca_cert")
 token_file = os.environ.get("TOKEN_FILE") or endpoint.get("token_file")
-reauth_file = os.environ.get("REAUTH_FILE") or endpoint.get("reauth_file")
 project = os.environ.get("PROJECT") or endpoint.get("project") or "project-a"
 task_id = os.environ.get("TASK_ID") or endpoint.get("task_id") or "live-remote"
 goal = os.environ.get("GOAL") or endpoint.get("goal") or DEFAULT_GOAL
@@ -110,7 +106,6 @@ for label, value in (
     ("ENDPOINT_FILE or SERVER", server_url),
     ("CACERT", cacert),
     ("TOKEN_FILE", token_file),
-    ("REAUTH_FILE", reauth_file),
 ):
     if not value:
         print(f"FAIL missing client input: {label}", file=sys.stderr)
@@ -137,7 +132,6 @@ def read_secret(path):
 
 
 token_value = read_secret(token_file)
-owner_secret = read_secret(reauth_file)
 
 
 class Api:
@@ -351,16 +345,6 @@ api.csrf = body["csrf_token"]
 record(True, enroll_name)
 
 
-# --- 2. Owner reauthentication ---
-reauth_name = "owner reauthentication succeeds"
-status, body, _ = api.request(
-    "POST", "/api/v1/auth/reauth", body={"password": owner_secret}, csrf=True
-)
-if not (status == 200 and isinstance(body, dict) and body.get("reauthenticated") is True):
-    fatal(reauth_name, f"status={status}")
-record(True, reauth_name)
-
-
 # --- 3. Task submission with the required goal ---
 submit_name = "task submission with the required goal succeeds (queued at version 2)"
 status, body, _ = api.request(
@@ -428,11 +412,6 @@ scope_hash = pending.get("scope_hash")
 if not approval_id or not scope_hash:
     fatal(approval_name, "pending approval without id or scope hash")
 status, body, _ = api.request(
-    "POST", "/api/v1/auth/reauth", body={"password": owner_secret}, csrf=True
-)
-if status != 200:
-    fatal(approval_name, f"fresh reauth status={status}")
-status, body, _ = api.request(
     "POST",
     f"/api/v1/projects/{project}/approvals/{approval_id}/decision",
     body={"decision": "approve", "expected_scope_hash": scope_hash},
@@ -450,83 +429,48 @@ if not approval_ok:
 record(True, approval_name)
 
 
-# --- 6. The granted approval resumes the task; no resume control is sent ---
+# --- 6/7. The granted approval resumes the task and the pairing survives the restart ---
+# One loop watches both: the service restarts right after the decision, so the
+# downtime can fall anywhere while the task is still being resumed.
 resume_name = "the approved task resumes without a resume control"
-deadline = time.time() + TIMEOUT
-while time.time() < deadline:
-    status, detail, _ = api.request("GET", f"/api/v1/projects/{project}/tasks/{task_id}")
-    current = detail.get("task") if isinstance(detail, dict) else None
-    if status != 200 or not isinstance(current, dict):
-        fatal(resume_name, f"task read status={status}")
-    if current.get("status") != "waiting":
-        break
-    time.sleep(0.05)
-else:
-    fatal(resume_name, "task still waiting after the approval")
-record(True, resume_name)
-
-
-# --- 7. Wait for the service restart: old session refused, service healthy again ---
 restart_name = (
-    "the restart is observed (old session refused, service healthy again) "
-    "and the token file re-enrolls a second session"
+    "the restart is observed and the paired session stays valid without a new enrollment token"
 )
 deadline = time.time() + TIMEOUT
 saw_down = False
-restarted = False
-old_session_status = None
-while time.time() < deadline:
+resumed = False
+back = False
+while time.time() < deadline and not (back and resumed):
     try:
-        health_status, _, _ = api.request("GET", "/health", auth=False, timeout=5)
+        status, detail, _ = api.request(
+            "GET", f"/api/v1/projects/{project}/tasks/{task_id}", timeout=5
+        )
     except (OSError, http.client.HTTPException, ssl.SSLError):
         saw_down = True
-        time.sleep(0.05)
+        time.sleep(0.02)
         continue
-    if health_status == 200:
-        if saw_down:
-            restarted = True
-            break
-        try:
-            old_session_status, _, _ = api.request(
-                "GET", f"/api/v1/projects/{project}/tasks", timeout=5
-            )
-        except (OSError, http.client.HTTPException, ssl.SSLError):
-            saw_down = True
-            continue
-        if old_session_status == 401:
-            restarted = True
-            break
-    time.sleep(0.05)
-if not restarted:
+    current = detail.get("task") if isinstance(detail, dict) else None
+    if status != 200 or not isinstance(current, dict):
+        fatal(resume_name, f"task read status={status}")
+    back = saw_down
+    resumed = current.get("status") != "waiting"
+    time.sleep(0.02)
+if not resumed:
+    fatal(resume_name, "task still waiting after the approval")
+record(True, resume_name)
+if not back:
     fatal(restart_name, "timed out waiting for the service restart")
-# The old session must stay refused after the restart.
-try:
-    old_after, _, _ = api.request("GET", f"/api/v1/projects/{project}/tasks", timeout=5)
-except (OSError, http.client.HTTPException, ssl.SSLError) as error:
-    fatal(restart_name, f"old session check failed: {type(error).__name__}")
-if old_after != 401:
-    fatal(restart_name, f"old session status={old_after}")
-api2 = Api()
-status, body, set_cookie = api2.request(
-    "POST",
-    "/api/v1/auth/enroll",
-    body=b"",
-    auth=False,
-    extra={"X-Enrollment-Token": token_value, "X-Device-Name": device_name},
+status, body, _ = api.request(
+    "GET", "/api/v1/auth/session", extra={"Sec-Fetch-Site": "same-origin"}, timeout=5
 )
-enroll_again_ok = (
+if not (
     status == 200
     and isinstance(body, dict)
-    and bool(body.get("session_id"))
-    and bool(body.get("cookie_value"))
-    and bool(body.get("csrf_token"))
-    and "Secure" in set_cookie
-)
-if not enroll_again_ok:
-    fatal(restart_name, f"re-enrollment status={status}")
-api2.session_id = body["session_id"]
-api2.cookie = body["cookie_value"]
-api2.csrf = body["csrf_token"]
+    and body.get("session_id") == api.session_id
+    and body.get("csrf_token") == api.csrf
+):
+    fatal(restart_name, f"session recovery status={status}")
+api2 = api
 record(True, restart_name)
 
 
@@ -594,11 +538,6 @@ revoke_name = (
     "session revocation succeeds and the revoked cookie answers 401 on the task read and the event stream"
 )
 status, body, _ = api2.request(
-    "POST", "/api/v1/auth/reauth", body={"password": owner_secret}, csrf=True
-)
-if status != 200:
-    fatal(revoke_name, f"fresh reauth status={status}")
-status, body, _ = api2.request(
     "POST",
     "/api/v1/auth/revoke-session",
     body={"session_id": api2.session_id},
@@ -651,5 +590,5 @@ record(
     f"read status={status} stream status={stream_status}",
 )
 
-sys.exit(0 if all(checks) and len(checks) == 11 else 1)
+sys.exit(0 if all(checks) and len(checks) == 10 else 1)
 PY

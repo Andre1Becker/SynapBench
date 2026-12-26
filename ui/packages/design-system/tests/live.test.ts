@@ -24,7 +24,6 @@ import {
   LIVE_ERROR_ALREADY_EXISTS,
   LIVE_ERROR_APPROVAL_EXPIRED,
   LIVE_ERROR_CONTROL_BLOCKED,
-  LIVE_ERROR_FRESH_REAUTH,
   LIVE_ERROR_INVALID_BODY,
   LIVE_ERROR_INVALID_QUERY,
   LIVE_ERROR_INVALID_TRANSITION,
@@ -37,7 +36,6 @@ import {
   LIVE_ERROR_PIN_APPROVAL_MISSING,
   LIVE_ERROR_PIN_APPROVAL_NOT_ONE_TIME,
   LIVE_ERROR_PIN_APPROVAL_PENDING,
-  LIVE_ERROR_PIN_APPROVAL_REAUTH,
   LIVE_ERROR_PIN_APPROVAL_REQUIRED,
   LIVE_ERROR_SCOPE_MISMATCH,
   LIVE_ERROR_VERSION_CONFLICT,
@@ -65,7 +63,6 @@ import {
   LIVE_FRAME_KEYS,
   LIVE_PAYLOAD_INVALID,
   LIVE_PRODUCT_API_CONTRACT_VERSION,
-  LIVE_REAUTH_KEYS,
   LIVE_SSE_BUFFER_MAX_CHARS,
   LIVE_STREAM_EVENT_LIMIT,
   LIVE_CONTRACT_VERSION,
@@ -126,7 +123,6 @@ import {
   isLiveEmergencySelection,
   isLiveExpectedVersion,
   isLiveGoal,
-  isLiveReauthSecret,
   isLiveRouteScopeMode,
   isLiveRouteScopePolicy,
   isLiveRouteScopeScope,
@@ -165,7 +161,6 @@ import {
   parseLiveExtension,
   parseLiveExtensionsList,
   parseLivePinApprovalResponse,
-  parseLiveReauthResponse,
   parseLiveResyncFrame,
   parseLiveRouteScopeClearResponse,
   parseLiveRouteScopeList,
@@ -179,7 +174,6 @@ import {
   readLiveCursor,
   readLiveDraft,
   readLiveGoalDraft,
-  reauthLiveOwner,
   releaseLiveEmergencyStop,
   requestLivePinApproval,
   runLiveTaskStream,
@@ -359,13 +353,11 @@ describe('live product API contract binding', () => {
     expect(rustStringArray(productApiSource, 'PRODUCT_WRITE_RESPONSE_KEYS')).toEqual([
       ...LIVE_WRITE_RESPONSE_KEYS,
     ]);
-    expect(LIVE_REAUTH_KEYS).toEqual(['reauthenticated']);
     expect(LIVE_RESYNC_KEYS).toEqual(['contract_version', 'error', 'min_seq']);
     expect(LIVE_ERROR_RESYNC_REQUIRED).toBe('resync_required');
-    expect(LIVE_ERROR_FRESH_REAUTH).toBe('fresh_reauth_required');
     expect(LIVE_ERROR_ALREADY_EXISTS).toBe('task_already_exists');
     expect(LIVE_ERROR_INVALID_BODY).toBe('invalid_body');
-    expect(LIVE_PRODUCT_API_CONTRACT_VERSION).toBe(17);
+    expect(LIVE_PRODUCT_API_CONTRACT_VERSION).toBe(18);
     expect(rustNumberConst(productApiSource, 'PRODUCT_MAX_GOAL_CHARS')).toBe(
       String(LIVE_GOAL_MAX_CHARS),
     );
@@ -378,7 +370,6 @@ describe('live product API contract binding', () => {
       ['PRODUCT_ERROR_INVALID_QUERY', 'invalid_query'],
       ['PRODUCT_ERROR_INVALID_BODY', 'invalid_body'],
       ['PRODUCT_ERROR_TASK_ALREADY_EXISTS', 'task_already_exists'],
-      ['PRODUCT_ERROR_FRESH_REAUTH_REQUIRED', 'fresh_reauth_required'],
       ['PRODUCT_ERROR_OWNER_REQUIRED', 'owner_required'],
       ['PRODUCT_ERROR_GRANT_REVOKE_FAILED', 'emergency_stop_grant_revoke_failed'],
       ['PRODUCT_ERROR_EMERGENCY_STOP_AUTHORITY', 'emergency_stop_authority'],
@@ -394,13 +385,11 @@ describe('live product API contract binding', () => {
       'session expired or revoked',
       'project not allowed',
       'route_not_allowed',
-      'reauthentication failed',
       'csrf or origin check failed',
     ]) {
       expect(remoteSource, label).toContain(label);
     }
-    expect(remoteSource).toContain('json!({"reauthenticated": true})');
-    for (const label of ['malformed json', 'reauthentication failed']) {
+    for (const label of ['malformed json']) {
       expect(remoteSource, label).toContain(`json!({"error": "${label}"})`);
     }
     expect(LIVE_CONTROL_ACTIONS).toEqual(['pause', 'stop', 'cancel', 'resume']);
@@ -480,7 +469,7 @@ describe('live product API contract binding', () => {
       'task_created',
       'task_status_changed',
     ]);
-    expect(frames.every((frame) => frame.contract_version === 17)).toBe(true);
+    expect(frames.every((frame) => frame.contract_version === 18)).toBe(true);
     expect(frames.every((frame) => frame.cursor.startsWith('v1.'))).toBe(true);
     let state = liveStreamOpen(liveStreamConnecting(initialLiveStreamState()));
     for (const frame of frames) {
@@ -499,7 +488,7 @@ describe('live product API contract binding', () => {
     const resyncFrame = parseLiveResyncFrame(JSON.parse(resyncFrames[0]!.data));
     expect(resyncFrame).toEqual({
       ok: true,
-      value: { contract_version: 17, error: 'resync_required', min_seq: 4 },
+      value: { contract_version: 18, error: 'resync_required', min_seq: 4 },
     });
     if (resyncFrame.ok) {
       const resynced = liveStreamResync(state, resyncFrame.value.min_seq);
@@ -563,10 +552,8 @@ describe('live product API contract binding', () => {
     );
     expect(unavailable.ok && unavailable.value.kind).toBe('unavailable');
     expect(liveErrorLabel('authentication required')).toBe('Not signed in');
-    expect(liveErrorLabel('reauthentication failed')).toBe('Reauthentication failed');
     expect(liveErrorLabel('owner_required')).toBe('Owner session required');
     expect(liveErrorLabel('csrf or origin check failed')).toBe('Origin or CSRF check failed');
-    expect(liveErrorLabel('fresh_reauth_required')).toBe('Fresh reauthentication required');
     expect(liveErrorLabel('task_already_exists')).toBe('Task already exists');
     expect(liveErrorLabel('invalid_body')).toBe('Request body rejected');
     expect(liveErrorLabel('malformed json')).toBe('Request body rejected');
@@ -587,7 +574,6 @@ describe('live product API contract binding', () => {
       [409, { error: 'resync_required', min_seq: 0 }],
       [409, { error: 'resync_required', min_seq: 2, extra: 1 }],
       [409, { error: 'resync_required' }],
-      [409, { error: 'fresh_reauth_required' }],
     ] as const) {
       expect(parseLiveErrorResponse(status, body), JSON.stringify(body)).toEqual({
         ok: false,
@@ -621,7 +607,7 @@ describe('live product API contract binding', () => {
         LIVE_CONTRACT_VERSION,
       ],
       [
-        { contract_version: 17, task: { task_id: 'task-gamma' } },
+        { contract_version: 18, task: { task_id: 'task-gamma' } },
         'task-gamma',
         LIVE_PAYLOAD_INVALID,
       ],
@@ -634,38 +620,6 @@ describe('live product API contract binding', () => {
       });
     }
 
-    expect(parseLiveReauthResponse(golden.write.reauth_success!.body)).toEqual({
-      ok: true,
-      value: true,
-    });
-    for (const body of [
-      { reauthenticated: false },
-      { reauthenticated: true, extra: 1 },
-      { reauthenticated: 'true' },
-      {},
-      null,
-    ]) {
-      expect(parseLiveReauthResponse(body)).toEqual({
-        ok: false,
-        label: LIVE_PAYLOAD_INVALID,
-      });
-    }
-
-    expect(
-      parseLiveErrorResponse(
-        golden.write.reauth_wrong_secret!.status,
-        golden.write.reauth_wrong_secret!.body,
-      ),
-    ).toEqual({ ok: true, value: { kind: 'auth', status: 401, error: 'reauthentication failed' } });
-    expect(
-      parseLiveErrorResponse(
-        golden.write.submit_before_reauth!.status,
-        golden.write.submit_before_reauth!.body,
-      ),
-    ).toEqual({
-      ok: true,
-      value: { kind: 'reauth', status: 403, error: 'fresh_reauth_required' },
-    });
     expect(
       parseLiveErrorResponse(
         golden.write.submit_invalid_body!.status,
@@ -736,7 +690,7 @@ describe('live product API contract binding', () => {
         LIVE_CONTRACT_VERSION,
       ],
       [
-        { contract_version: 17, task: { task_id: 'task-gamma' } },
+        { contract_version: 18, task: { task_id: 'task-gamma' } },
         'task-gamma',
         LIVE_PAYLOAD_INVALID,
       ],
@@ -753,7 +707,7 @@ describe('live product API contract binding', () => {
       ['control_version_conflict', 'version_conflict'],
       ['control_invalid_transition', 'invalid_transition'],
       ['control_missing_checkpoint', 'missing_checkpoint'],
-      ['control_blocked', 'control_blocked'],
+      ['control_blocked', 'emergency_stop_active'],
     ] as const) {
       const record = golden.write[key]!;
       expect(record.status, key).toBe(409);
@@ -774,16 +728,18 @@ describe('live product API contract binding', () => {
         golden.write.control_not_found!.body,
       ),
     ).toEqual({ ok: true, value: { kind: 'denied', status: 404, error: 'not_found' } });
-    expect(
-      parseLiveErrorResponse(
-        golden.write.control_before_reauth!.status,
-        golden.write.control_before_reauth!.body,
-      ),
-    ).toEqual({ ok: true, value: { kind: 'reauth', status: 403, error: 'fresh_reauth_required' } });
     expect(liveErrorLabel('version_conflict')).toBe('Task changed; reload required');
     expect(liveErrorLabel('invalid_transition')).toBe('Task status does not allow this action');
     expect(liveErrorLabel('missing_checkpoint')).toBe('No retained checkpoint for this task');
-    expect(liveErrorLabel('control_blocked')).toBe('Blocked by a task control guard');
+    expect(liveErrorLabel('control_blocked')).toBe(
+      'Refused by a safety guard of this task (for example loop, drift or budget limits)',
+    );
+    expect(liveErrorLabel('emergency_stop_active')).toBe(
+      'Blocked: the emergency stop is active. Release the emergency stop first.',
+    );
+    expect(liveErrorLabel('emergency_stop_not_released')).toBe(
+      'Blocked: the emergency stop halted this task and the release did not include it',
+    );
     expect(liveErrorLabel('not_found')).toBe('Not found');
     expect(liveErrorLabel('route_not_allowed')).toBe('Route not allowed');
   });
@@ -815,7 +771,7 @@ describe('live product API contract binding', () => {
         LIVE_CONTRACT_VERSION,
       ],
       [
-        { contract_version: 17, task: { task_id: 'task-omega' } },
+        { contract_version: 18, task: { task_id: 'task-omega' } },
         'task-omega',
         LIVE_PAYLOAD_INVALID,
       ],
@@ -832,14 +788,12 @@ describe('live product API contract binding', () => {
       'steer_invalid_transition',
       'steer_invalid_body',
       'steer_not_found',
-      'steer_before_reauth',
     ] as const) {
       const [status, error, kind] = {
         steer_version_conflict: [409, 'version_conflict', 'protocol'],
         steer_invalid_transition: [409, 'invalid_transition', 'protocol'],
         steer_invalid_body: [400, 'invalid_body', 'protocol'],
         steer_not_found: [404, 'not_found', 'denied'],
-        steer_before_reauth: [403, 'fresh_reauth_required', 'reauth'],
       }[key] as [number, string, string];
       const record = golden.write[key]!;
       expect(record.status, key).toBe(status);
@@ -929,7 +883,6 @@ describe('live product API contract binding', () => {
       ['PRODUCT_ERROR_INVALID_TRANSITION', 'invalid_transition'],
       ['PRODUCT_ERROR_INVALID_BODY', 'invalid_body'],
       ['PRODUCT_ERROR_OWNER_REQUIRED', 'owner_required'],
-      ['PRODUCT_ERROR_FRESH_REAUTH_REQUIRED', 'fresh_reauth_required'],
       ['PRODUCT_ERROR_SOURCE_UNAVAILABLE', 'source_unavailable'],
     ] as const) {
       const match = new RegExp(`pub const ${name}: &str = "([a-z_]+)";`).exec(productApiSource);
@@ -1037,7 +990,7 @@ describe('live product API contract binding', () => {
       ],
       [
         {
-          contract_version: 17,
+          contract_version: 18,
           approval: {
             ...approveBody.approval,
             status: 'pending',
@@ -1062,7 +1015,6 @@ describe('live product API contract binding', () => {
       ['approval_decision_expired', 409, 'approval_expired', 'protocol'],
       ['approval_decision_not_found', 404, 'not_found', 'denied'],
       ['approval_decision_invalid_body', 400, 'invalid_body', 'protocol'],
-      ['approval_decision_before_reauth', 403, 'fresh_reauth_required', 'reauth'],
     ] as const) {
       const record = golden.write[key]!;
       expect(record.status, key).toBe(status);
@@ -1084,9 +1036,6 @@ describe('live product API contract binding', () => {
       'Approval scope changed; reload required',
     );
     expect(liveApprovalDecisionErrorLabel('approval_expired')).toBe('Approval expired');
-    expect(liveApprovalDecisionErrorLabel('fresh_reauth_required')).toBe(
-      'Fresh reauthentication required',
-    );
     expect(liveApprovalDecisionErrorLabel('not_found')).toBe('Not found');
     expect(liveApprovalDecisionErrorLabel('owner_required')).toBe('Owner session required');
   });
@@ -1139,10 +1088,10 @@ describe('live write client helpers', () => {
       csrfToken: 'csrf-token-0123456789',
       fetchImpl: (async () => {
         refusedCalls += 1;
-        return fakeJsonResponse(403, golden.write.submit_before_reauth!.body);
+        return fakeJsonResponse(403, { error: 'owner_required' });
       }) as unknown as typeof fetch,
     });
-    expect(refused).toEqual({ ok: false, label: 'fresh_reauth_required' });
+    expect(refused).toEqual({ ok: false, label: 'owner_required' });
     expect(refusedCalls).toBe(1);
 
     // Invalid inputs never reach the network.
@@ -1221,69 +1170,8 @@ describe('live write client helpers', () => {
     expect(isLiveGoal(null)).toBe(false);
   });
 
-  it('reauthenticates the owner once with the secret only in the JSON body', async () => {
-    const calls: Array<{ url: string; init: RequestInit }> = [];
-    const secret = 'owner-reauth-fixture-secret';
-    const fetchImpl = (async (url: string, init: RequestInit) => {
-      calls.push({ url, init });
-      return fakeJsonResponse(200, golden.write.reauth_success!.body);
-    }) as unknown as typeof fetch;
-    const result = await reauthLiveOwner({
-      apiBase: '',
-      csrfToken: 'csrf-token-0123456789',
-      secret,
-      fetchImpl,
-    });
-    expect(result).toEqual({ ok: true, value: true });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe('/api/v1/auth/reauth');
-    expect(calls[0]!.url).not.toContain(secret);
-    expect(calls[0]!.init.method).toBe('POST');
-    expect(calls[0]!.init.credentials).toBe('same-origin');
-    expect(calls[0]!.init.headers).toMatchObject({
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': 'csrf-token-0123456789',
-    });
-    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ password: secret });
-
-    let wrongCalls = 0;
-    const wrong = await reauthLiveOwner({
-      apiBase: '',
-      csrfToken: 'csrf-token-0123456789',
-      secret: 'wrong-secret',
-      fetchImpl: (async () => {
-        wrongCalls += 1;
-        return fakeJsonResponse(401, golden.write.reauth_wrong_secret!.body);
-      }) as unknown as typeof fetch,
-    });
-    expect(wrong).toEqual({ ok: false, label: 'reauthentication failed' });
-    expect(wrongCalls).toBe(1);
-
-    let invalidCalls = 0;
-    const noNetwork = (async () => {
-      invalidCalls += 1;
-      return fakeJsonResponse(200, golden.write.reauth_success!.body);
-    }) as unknown as typeof fetch;
-    for (const badSecret of ['', 'x'.repeat(513), 'line\nbreak', 'tab\tsecret', 'null\0byte']) {
-      expect(
-        await reauthLiveOwner({
-          apiBase: '',
-          csrfToken: 'csrf-token-0123456789',
-          secret: badSecret,
-          fetchImpl: noNetwork,
-        }),
-      ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
-    }
-    expect(invalidCalls).toBe(0);
-    expect(isLiveReauthSecret('valid-secret')).toBe(true);
-    expect(isLiveReauthSecret('')).toBe(false);
-    expect(isLiveReauthSecret('tab\tsecret')).toBe(false);
-  });
-
   it('requires the documented success statuses and fails closed on write-route resync bodies', async () => {
     const submitCreated = golden.write.submit_created!.body;
-    const reauthOk = golden.write.reauth_success!.body;
     expect(
       await submitLiveTask({
         apiBase: '',
@@ -1292,14 +1180,6 @@ describe('live write client helpers', () => {
         goal: 'inspect the failing report',
         csrfToken: 'csrf-token-0123456789',
         fetchImpl: (async () => fakeJsonResponse(200, submitCreated)) as unknown as typeof fetch,
-      }),
-    ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
-    expect(
-      await reauthLiveOwner({
-        apiBase: '',
-        csrfToken: 'csrf-token-0123456789',
-        secret: 'owner-reauth-fixture-secret',
-        fetchImpl: (async () => fakeJsonResponse(201, reauthOk)) as unknown as typeof fetch,
       }),
     ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
     expect(
@@ -1515,12 +1395,11 @@ describe('live task control client helpers', () => {
     expect(refusedCalls).toBe(1);
 
     for (const [status, body, label] of [
-      [403, golden.write.control_before_reauth!.body, 'fresh_reauth_required'],
       [400, golden.write.control_invalid_body!.body, 'invalid_body'],
       [404, golden.write.control_not_found!.body, 'not_found'],
       [409, golden.write.control_invalid_transition!.body, 'invalid_transition'],
       [409, golden.write.control_missing_checkpoint!.body, 'missing_checkpoint'],
-      [409, golden.write.control_blocked!.body, 'control_blocked'],
+      [409, golden.write.control_blocked!.body, 'emergency_stop_active'],
       [503, { error: 'source_unavailable' }, 'source_unavailable'],
       [403, { error: 'route_not_allowed' }, 'route_not_allowed'],
       [403, { error: 'owner_required' }, 'owner_required'],
@@ -1622,7 +1501,7 @@ describe('live task control client helpers', () => {
         ...input,
         fetchImpl: (async () =>
           fakeJsonResponse(200, {
-            contract_version: 17,
+            contract_version: 18,
             task: {
               ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
               task_id: 'task-other',
@@ -1721,7 +1600,6 @@ describe('live steering client helpers', () => {
     expect(refusedCalls).toBe(1);
 
     for (const [status, goldenBody, label] of [
-      [403, golden.write.steer_before_reauth!.body, 'fresh_reauth_required'],
       [400, golden.write.steer_invalid_body!.body, 'invalid_body'],
       [404, golden.write.steer_not_found!.body, 'not_found'],
       [409, golden.write.steer_invalid_transition!.body, 'invalid_transition'],
@@ -1945,7 +1823,7 @@ describe('live steering client helpers', () => {
         ...input,
         fetchImpl: (async () =>
           fakeJsonResponse(200, {
-            contract_version: 17,
+            contract_version: 18,
             task: {
               ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
               task_id: 'task-other',
@@ -2165,7 +2043,6 @@ describe('live steering client helpers', () => {
       [409, golden.write.approval_decision_expired!.body, 'approval_expired'],
       [404, golden.write.approval_decision_not_found!.body, 'not_found'],
       [400, golden.write.approval_decision_invalid_body!.body, 'invalid_body'],
-      [403, golden.write.approval_decision_before_reauth!.body, 'fresh_reauth_required'],
       [503, { error: 'source_unavailable' }, 'source_unavailable'],
       [403, { error: 'route_not_allowed' }, 'route_not_allowed'],
       [403, { error: 'owner_required' }, 'owner_required'],
@@ -2263,7 +2140,7 @@ describe('live steering client helpers', () => {
         ...validInput,
         fetchImpl: (async () =>
           fakeJsonResponse(200, {
-            contract_version: 17,
+            contract_version: 18,
             approval: { ...approveBody.approval, approval_id: 'approval-000002' },
           })) as unknown as typeof fetch,
       }),
@@ -2505,7 +2382,6 @@ describe('live emergency stop contract binding, parsers and helpers', () => {
     for (const [key, status, error, kind] of [
       ['emergency_stop_activate_conflict', 409, 'control_blocked', 'protocol'],
       ['emergency_stop_get_invalid_query', 400, 'invalid_query', 'protocol'],
-      ['emergency_stop_before_reauth', 403, 'fresh_reauth_required', 'reauth'],
       ['emergency_stop_release_invalid_body', 400, 'invalid_body', 'protocol'],
       ['emergency_stop_release_version_conflict', 409, 'version_conflict', 'protocol'],
     ] as const) {
@@ -2659,7 +2535,6 @@ describe('live emergency stop contract binding, parsers and helpers', () => {
     for (const [status, goldenBody, label] of [
       [400, golden.write.emergency_stop_release_invalid_body!.body, 'invalid_body'],
       [409, golden.write.emergency_stop_release_version_conflict!.body, 'version_conflict'],
-      [403, golden.write.emergency_stop_before_reauth!.body, 'fresh_reauth_required'],
       [403, { error: 'owner_required' }, 'owner_required'],
       [503, { error: 'source_unavailable' }, 'source_unavailable'],
       [403, { error: 'route_not_allowed' }, 'route_not_allowed'],
@@ -2803,7 +2678,7 @@ describe('live payload validation', () => {
 
   it('validates list and detail wrappers, contract version, order and truncation', () => {
     const list = {
-      contract_version: 17,
+      contract_version: 18,
       project_id: 'project-a',
       tasks: [validTask, { ...validTask, task_id: 'task-beta' }],
       truncated: false,
@@ -2849,19 +2724,19 @@ describe('live payload validation', () => {
 
     expect(
       parseLiveTaskDetail(
-        { contract_version: 17, task: validTask },
+        { contract_version: 18, task: validTask },
         { projectId: 'project-a', taskId: 'task-alpha' },
       ).ok,
     ).toBe(true);
     expect(
       parseLiveTaskDetail(
-        { contract_version: 17, task: { ...validTask, task_id: 'task-beta' } },
+        { contract_version: 18, task: { ...validTask, task_id: 'task-beta' } },
         { projectId: 'project-a', taskId: 'task-alpha' },
       ),
     ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
     expect(
       parseLiveTaskDetail(
-        { contract_version: 17, task: validTask, extra: 1 },
+        { contract_version: 18, task: validTask, extra: 1 },
         { projectId: 'project-a', taskId: 'task-alpha' },
       ),
     ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
@@ -2873,7 +2748,7 @@ describe('live payload validation', () => {
     };
     const validApproval = approvalBodies.approvals[0]!;
     const validList = {
-      contract_version: 17,
+      contract_version: 18,
       project_id: golden.project_id,
       approvals: approvalBodies.approvals,
       truncated: false,
@@ -3085,7 +2960,7 @@ describe('live payload validation', () => {
       ],
       [
         {
-          contract_version: 17,
+          contract_version: 18,
           approval: {
             ...approveBody.approval,
             status: 'pending',
@@ -3097,7 +2972,7 @@ describe('live payload validation', () => {
         LIVE_PAYLOAD_INVALID,
       ],
       [
-        { contract_version: 17, approval: approveBody.approval },
+        { contract_version: 18, approval: approveBody.approval },
         { projectId: golden.project_id, approvalId: 'bad id' },
         LIVE_PAYLOAD_INVALID,
       ],
@@ -3184,15 +3059,15 @@ describe('live payload validation', () => {
     ).toEqual({ ok: false, label: 'interface_unknown_event_type' });
 
     expect(
-      parseLiveResyncFrame({ contract_version: 17, error: 'resync_required', min_seq: 5 }),
+      parseLiveResyncFrame({ contract_version: 18, error: 'resync_required', min_seq: 5 }),
     ).toEqual({
       ok: true,
-      value: { contract_version: 17, error: 'resync_required', min_seq: 5 },
+      value: { contract_version: 18, error: 'resync_required', min_seq: 5 },
     });
     expect(
-      parseLiveResyncFrame({ contract_version: 17, error: 'resync_required', min_seq: 0 }),
+      parseLiveResyncFrame({ contract_version: 18, error: 'resync_required', min_seq: 0 }),
     ).toEqual({ ok: false, label: LIVE_PAYLOAD_INVALID });
-    expect(parseLiveResyncFrame({ contract_version: 17, error: 'other', min_seq: 5 })).toEqual({
+    expect(parseLiveResyncFrame({ contract_version: 18, error: 'other', min_seq: 5 })).toEqual({
       ok: false,
       label: LIVE_PAYLOAD_INVALID,
     });
@@ -3265,7 +3140,7 @@ describe('SSE decoder', () => {
     const frames = decodeAll(golden.event_stream.body);
     expect(frames.map((frame) => frame.event)).toEqual(['task_event', 'task_event']);
     expect(frames[0]!.id).toBe('1');
-    expect(JSON.parse(frames[0]!.data).contract_version).toBe(17);
+    expect(JSON.parse(frames[0]!.data).contract_version).toBe(18);
 
     const resyncFrames = decodeAll(
       'event: resync\ndata: {"contract_version":5,"error":"resync_required","min_seq":3}\n\n',
@@ -3483,11 +3358,11 @@ describe('live API base, enrollment, task list and stream transport', () => {
       gapCalls += 1;
       return fakeStreamResponse([
         `id: 1\nevent: task_event\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           cursor: frames[0]!.cursor,
           event: frames[0]!.event,
         })}\n\nid: 1\nevent: task_event\ndata: ${JSON.stringify({
-          contract_version: 17,
+          contract_version: 18,
           cursor: frames[0]!.cursor,
           event: frames[0]!.event,
         })}\n\n`,
@@ -3521,7 +3396,7 @@ describe('live API base, enrollment, task list and stream transport', () => {
         fakeStreamResponse(
           [
             `id: 7\nevent: task_event\ndata: ${JSON.stringify({
-              contract_version: 17,
+              contract_version: 18,
               cursor: 'v1.sparse-cursor',
               event: { ...frames[0]!.event, seq: 7 },
             })}\n\n`,
@@ -3941,12 +3816,6 @@ describe('live route-scope contract binding and parsers', () => {
         'Pin approval does not match this change',
       ],
       [
-        'PRODUCT_ERROR_PIN_APPROVAL_REAUTH',
-        LIVE_ERROR_PIN_APPROVAL_REAUTH,
-        'pin_approval_reauth',
-        'Fresh reauthentication required for pin approval',
-      ],
-      [
         'PRODUCT_ERROR_PIN_APPROVAL_NOT_ONE_TIME',
         LIVE_ERROR_PIN_APPROVAL_NOT_ONE_TIME,
         'pin_approval_not_one_time',
@@ -4082,7 +3951,6 @@ describe('live route-scope contract binding and parsers', () => {
 
     for (const [key, status, error, kind] of [
       ['route_scope_invalid_body', 400, 'invalid_body', 'protocol'],
-      ['route_scope_before_reauth', 403, 'fresh_reauth_required', 'reauth'],
       ['route_scope_pin_required', 409, 'pin_approval_required', 'protocol'],
       ['route_scope_pin_approval_invalid_body', 400, 'invalid_body', 'protocol'],
       ['route_scope_pin_missing', 409, 'pin_approval_missing', 'protocol'],
@@ -4296,7 +4164,7 @@ describe('live route-scope contract binding and parsers', () => {
 
     const validClear = golden.write.route_scope_clear!.body as Record<string, unknown>;
     const resolvedClear: Record<string, unknown> = {
-      contract_version: 17,
+      contract_version: 18,
       action: 'clear',
       setting: null,
     };
@@ -4706,11 +4574,9 @@ describe('live route-scope client helpers', () => {
       [409, golden.write.route_scope_pin_mismatch!.body, 'pin_approval_mismatch'],
       [409, golden.write.route_scope_pin_consumed!.body, 'pin_approval_consumed'],
       [409, { error: 'pin_approval_expired' }, 'pin_approval_expired'],
-      [409, { error: 'pin_approval_reauth' }, 'pin_approval_reauth'],
       [409, { error: 'pin_approval_not_one_time' }, 'pin_approval_not_one_time'],
       [409, { error: 'pin_approval_limit' }, 'pin_approval_limit'],
       [400, golden.write.route_scope_invalid_body!.body, 'invalid_body'],
-      [403, golden.write.route_scope_before_reauth!.body, 'fresh_reauth_required'],
       [503, { error: 'source_unavailable' }, 'source_unavailable'],
       [403, { error: 'route_not_allowed' }, 'route_not_allowed'],
       [403, { error: 'owner_required' }, 'owner_required'],
@@ -4877,7 +4743,7 @@ describe('live route-scope client helpers', () => {
       fetchImpl: (async (url: string, init: RequestInit) => {
         omitted.push({ url, init });
         return fakeJsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           action: 'clear',
           setting: null,
         });
@@ -4888,7 +4754,6 @@ describe('live route-scope client helpers', () => {
     expect(Object.keys(omittedBody).sort()).toEqual(['action', 'scope', 'scope_ref'].sort());
 
     for (const [status, goldenBody, label] of [
-      [403, golden.write.route_scope_before_reauth!.body, 'fresh_reauth_required'],
       [409, golden.write.route_scope_pin_required!.body, 'pin_approval_required'],
       [409, golden.write.route_scope_pin_consumed!.body, 'pin_approval_consumed'],
       [400, golden.write.route_scope_invalid_body!.body, 'invalid_body'],
@@ -5034,7 +4899,7 @@ describe('live route-scope client helpers', () => {
         nullPins.push({ url, init });
         const body = pinBody() as { contract_version: number; approval: Record<string, unknown> };
         return fakeJsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           approval: {
             ...body.approval,
             parameters: {
@@ -5064,7 +4929,7 @@ describe('live route-scope client helpers', () => {
         clearCalls.push({ url, init });
         const body = pinBody() as { contract_version: number; approval: Record<string, unknown> };
         return fakeJsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           approval: {
             ...body.approval,
             parameters: {
@@ -5091,7 +4956,6 @@ describe('live route-scope client helpers', () => {
     for (const [status, goldenBody, label] of [
       [409, { error: 'pin_approval_limit' }, 'pin_approval_limit'],
       [409, golden.write.route_scope_pin_mismatch!.body, 'pin_approval_mismatch'],
-      [403, golden.write.route_scope_before_reauth!.body, 'fresh_reauth_required'],
       [400, golden.write.route_scope_pin_approval_invalid_body!.body, 'invalid_body'],
       [503, { error: 'source_unavailable' }, 'source_unavailable'],
       [403, { error: 'route_not_allowed' }, 'route_not_allowed'],
@@ -5453,7 +5317,7 @@ describe('live cursor retention store', () => {
         if (calls === 1) {
           return fakeStreamResponse([
             `id: 3\nevent: task_event\ndata: ${JSON.stringify({
-              contract_version: 17,
+              contract_version: 18,
               cursor: 'v1.resumed-cursor-3',
               event: { ...frames[1]!.event, seq: 3, state_version: 3 },
             })}\n\n`,
@@ -5576,7 +5440,7 @@ describe('live extensions read-only client', () => {
 
   it('parses the Rust golden extensions listing and refuses malformed variants', () => {
     expect(golden.write.extensions_list!.status).toBe(200);
-    expect(goldenList.contract_version).toBe(17);
+    expect(goldenList.contract_version).toBe(18);
     const list = parseLiveExtensionsList(goldenList, golden.project_id);
     expect(list.ok).toBe(true);
     if (!list.ok) {

@@ -16,7 +16,7 @@ use impkeeper_orchestrator::{
     ExtensionReviewRequest, InstallScope, InstallState, InstallTarget, Orchestrator,
     OrchestratorError, ScopeContext, ScopeRef, extension_approval_scope,
 };
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 
 const SKILL_SHA256: &str = "1120b3769e2985cefb3d25be981b1f914abeba57ae079b83c20c666c164fa9fe";
 const LICENSE_SHA256: &str = "bc6b3af2f331cbc7fb0da1344efb2cbe5877a31498b4d70dbc7000f3405a1362";
@@ -37,7 +37,7 @@ fn approve(
     let scope = extension_approval_scope(binding);
     let id = store.submit(scope.clone(), None, false).expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "probe-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "probe-session", NOW);
     store
         .approve(&id, &scope, "owner", Some(&proof))
         .expect("approve");

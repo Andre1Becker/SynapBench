@@ -16,9 +16,6 @@ use thiserror::Error;
 
 use crate::policy::RiskTier;
 
-/// Upper bound for a fresh reauthentication to satisfy R3/R4 approval.
-pub const REAUTH_WINDOW_SECONDS: i64 = 120;
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ApprovalError {
     #[error("approval not found")]
@@ -33,8 +30,8 @@ pub enum ApprovalError {
     MaterialChange,
     #[error("approval already consumed")]
     AlreadyConsumed,
-    #[error("fresh reauthentication required")]
-    ReauthRequired,
+    #[error("authenticated owner decision required")]
+    OwnerProofRequired,
     #[error("authority cannot be created from model output")]
     ModelAuthorityDenied,
     #[error("approval pending limit reached")]
@@ -60,7 +57,7 @@ impl ApprovalError {
             Self::Expired => "expired",
             Self::MaterialChange => "material_change",
             Self::AlreadyConsumed => "consumed",
-            Self::ReauthRequired => "reauth_required",
+            Self::OwnerProofRequired => "owner_proof_required",
             Self::ModelAuthorityDenied => "model_authority_denied",
             Self::LimitReached => "limit_reached",
             Self::SchemaMismatch => APPROVALS_SCHEMA_REASON,
@@ -101,11 +98,12 @@ impl ApprovalScope {
     }
 }
 
-/// Proof that the owner reauthenticated recently for a critical action.
+/// Proof that an authenticated owner session made the decision (ADR 0172: no
+/// re-authentication and no age limit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReauthProof {
+pub struct OwnerProof {
     pub session_id: String,
-    pub reauthenticated_at: i64,
+    pub authenticated_at: i64,
     /// Only the runtime's authentication boundary constructs this.
     principal: OwnerPrincipal,
 }
@@ -123,22 +121,17 @@ impl OwnerPrincipal {
     }
 }
 
-impl ReauthProof {
+impl OwnerProof {
     pub fn from_authenticated_session(
         principal: &OwnerPrincipal,
         session_id: impl Into<String>,
-        reauthenticated_at: i64,
+        authenticated_at: i64,
     ) -> Self {
         Self {
             session_id: session_id.into(),
-            reauthenticated_at,
+            authenticated_at,
             principal: principal.clone(),
         }
-    }
-
-    fn is_valid(&self, now: i64) -> bool {
-        let age = now.saturating_sub(self.reauthenticated_at);
-        (0..=REAUTH_WINDOW_SECONDS).contains(&age)
     }
 }
 
@@ -746,7 +739,7 @@ impl ApprovalStore {
         id: &str,
         presented_scope: &ApprovalScope,
         decided_by: &str,
-        reauth: Option<&ReauthProof>,
+        proof: Option<&OwnerProof>,
     ) -> Result<(), ApprovalError> {
         let now = self.clock.now_unix_seconds();
         let mut backend = self.inner.lock().expect("approval store lock");
@@ -780,11 +773,8 @@ impl ApprovalStore {
             approval.scope.risk,
             RiskTier::R3Sensitive | RiskTier::R4Critical
         );
-        if needs_high_assurance {
-            let proof = reauth.ok_or(ApprovalError::ReauthRequired)?;
-            if !proof.is_valid(now) {
-                return Err(ApprovalError::ReauthRequired);
-            }
+        if needs_high_assurance && proof.is_none() {
+            return Err(ApprovalError::OwnerProofRequired);
         }
         approval.status = ApprovalStatus::Approved {
             decided_by: decided_by.to_string(),
@@ -1038,9 +1028,9 @@ mod tests {
         }
     }
 
-    fn owner_reauth(now: i64) -> ReauthProof {
+    fn owner_proof(now: i64) -> OwnerProof {
         let principal = OwnerPrincipal::owner();
-        ReauthProof::from_authenticated_session(&principal, "session-owner", now)
+        OwnerProof::from_authenticated_session(&principal, "session-owner", now)
     }
 
     struct SharedClock(Arc<FixedClock>);
@@ -1067,27 +1057,24 @@ mod tests {
     }
 
     #[test]
-    fn r3_and_r4_require_fresh_reauth_and_expire() {
+    fn r3_and_r4_require_an_owner_proof_of_any_age() {
         let clock = Arc::new(FixedClock::new(1000));
         let store = ApprovalStore::new(Box::new(SharedClock(clock.clone())));
         let id = store
             .submit(scope(RiskTier::R4Critical), None, true)
             .unwrap();
-        // No reauth proof -> denied.
         assert_eq!(
             store.approve(&id, &scope(RiskTier::R4Critical), "owner", None),
-            Err(ApprovalError::ReauthRequired)
+            Err(ApprovalError::OwnerProofRequired)
         );
-        // Stale reauth -> denied.
         clock.set(5000);
-        let stale = owner_reauth(1000);
-        assert_eq!(
-            store.approve(&id, &scope(RiskTier::R4Critical), "owner", Some(&stale)),
-            Err(ApprovalError::ReauthRequired)
-        );
-        let fresh = owner_reauth(5000);
         store
-            .approve(&id, &scope(RiskTier::R4Critical), "owner", Some(&fresh))
+            .approve(
+                &id,
+                &scope(RiskTier::R4Critical),
+                "owner",
+                Some(&owner_proof(1000)),
+            )
             .unwrap();
         assert!(matches!(
             store.revalidate(&id, &scope(RiskTier::R4Critical)),
@@ -1102,7 +1089,7 @@ mod tests {
         let store = ApprovalStore::new(Box::new(FixedClock::new(1000)));
         let original = scope(RiskTier::R2Modify);
         let id = store.submit(original.clone(), None, true).unwrap();
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store
             .approve(&id, &original, "owner", Some(&fresh))
             .unwrap();
@@ -1143,7 +1130,7 @@ mod tests {
         let store = ApprovalStore::new(Box::new(SharedClock(clock.clone())));
         let s = scope(RiskTier::R2Modify);
         let id = store.submit(s.clone(), Some(2000), false).unwrap();
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store.approve(&id, &s, "owner", Some(&fresh)).unwrap();
         clock.set(2001);
         assert_eq!(store.revalidate(&id, &s), Err(ApprovalError::Expired));
@@ -1155,7 +1142,7 @@ mod tests {
         let store = Arc::new(ApprovalStore::new(Box::new(SharedClock(clock))));
         let s = scope(RiskTier::R2Modify);
         let id = store.submit(s.clone(), None, true).unwrap();
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store.approve(&id, &s, "owner", Some(&fresh)).unwrap();
 
         let mut handles = Vec::new();
@@ -1198,7 +1185,7 @@ mod tests {
         let store = ApprovalStore::new(Box::new(SharedClock(clock.clone())));
         let s = scope(RiskTier::R2Modify);
         let approved = store.submit(s.clone(), Some(2000), false).unwrap();
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store.approve(&approved, &s, "owner", Some(&fresh)).unwrap();
         let denied = store.submit(s.clone(), Some(2000), false).unwrap();
         store.deny(&denied).unwrap();
@@ -1240,7 +1227,7 @@ mod tests {
             first
         );
         assert_eq!(store.list_pending().len(), 1);
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store
             .approve(&first, &original, "owner", Some(&fresh))
             .unwrap();
@@ -1305,7 +1292,7 @@ mod tests {
     fn resolve_or_submit_reuses_consumed_invalidated_and_expired_records() {
         let clock = Arc::new(FixedClock::new(1000));
         let store = ApprovalStore::new(Box::new(SharedClock(clock.clone())));
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
 
         let original = scope(RiskTier::R2Modify);
         let consumed = store
@@ -1443,7 +1430,7 @@ mod tests {
     fn withdraw_pending_only_invalidates_a_pending_record() {
         let store = ApprovalStore::new(Box::new(FixedClock::new(1000)));
         let s = scope(RiskTier::R2Modify);
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
 
         // Pending -> Invalidated.
         let pending = store.submit(s.clone(), None, true).unwrap();
@@ -1519,7 +1506,7 @@ mod tests {
         let clock = Arc::new(FixedClock::new(1000));
         let store = ApprovalStore::new(Box::new(SharedClock(clock.clone())));
         let s = scope(RiskTier::R2Modify);
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
 
         let denied = store.submit(s.clone(), Some(2000), false).unwrap();
         store.deny(&denied).unwrap();
@@ -1617,7 +1604,7 @@ mod tests {
             store.revalidate(&id, &s),
             Ok(ApprovalOutcome::AwaitingDecision)
         );
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         store
             .approve(&id, &s, "owner", Some(&fresh))
             .expect("approve exact hash");
@@ -1875,7 +1862,7 @@ mod tests {
         let path = dir.path().join("durable-cross-connection.sqlite");
         let clock = Arc::new(FixedClock::new(1000));
         migrate_database(&path, &FixedClock::new(1000));
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         let base_scope = scope(RiskTier::R2Modify);
         for round in 0..3 {
             // Two durable stores open their own SQLite connections to the same
@@ -1953,7 +1940,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("stale-cas.sqlite");
         migrate_database(&path, &FixedClock::new(1000));
-        let fresh = owner_reauth(1000);
+        let fresh = owner_proof(1000);
         let s = scope(RiskTier::R2Modify);
         let first = ApprovalStore::open_durable(
             &path,
@@ -2033,7 +2020,7 @@ mod tests {
         );
         // The pre-stop pending approval cannot be approved; the fixed label
         // and no state change.
-        let fresh = owner_reauth(2000);
+        let fresh = owner_proof(2000);
         assert_eq!(
             store.approve(&pre_stop, &s, "owner", Some(&fresh)),
             Err(ApprovalError::EmergencyStop)
@@ -2071,7 +2058,7 @@ mod tests {
         let post_stop = store
             .submit(s.clone(), None, true)
             .expect("post-stop submit");
-        let fresh = owner_reauth(2000);
+        let fresh = owner_proof(2000);
         store
             .approve(&post_stop, &s, "owner", Some(&fresh))
             .expect("approve post-stop");
@@ -2104,13 +2091,13 @@ mod tests {
             "a later activation advances the watermark"
         );
         assert_eq!(
-            store.approve(&between, &s, "owner", Some(&owner_reauth(3000))),
+            store.approve(&between, &s, "owner", Some(&owner_proof(3000))),
             Err(ApprovalError::EmergencyStop),
             "approvals created between the two activations die against the later stop"
         );
         let fresh_id = store.submit(s.clone(), None, true).expect("fresh submit");
         store
-            .approve(&fresh_id, &s, "owner", Some(&owner_reauth(3000)))
+            .approve(&fresh_id, &s, "owner", Some(&owner_proof(3000)))
             .expect("approve after the latest stop");
     }
 
@@ -2264,7 +2251,7 @@ mod tests {
             Err(ApprovalError::StoreUnavailable)
         );
         assert_eq!(
-            store.approve(&id, &s, "owner", Some(&owner_reauth(1000))),
+            store.approve(&id, &s, "owner", Some(&owner_proof(1000))),
             Err(ApprovalError::StoreUnavailable)
         );
         assert_eq!(

@@ -25,3 +25,5 @@ The WP02 remote contract requires fresh reauthentication within 120 seconds for 
 
 - Round 15 Q221: platform-synced passkeys are allowed provided user verification is required on every assertion and the assertion stays bound to the enrolled per-device session and action; the credential is not required to be hardware-bound to one phone. The device session and enrollment gates remain the binding authority.
 - Round 15 Q222: each server installation has one canonical HTTPS origin used for pairing, the passkey relying-party ID and all API calls; other access hostnames redirect to it or do not support passkey operations, and changing the origin requires re-pairing and re-registering passkeys.
+
+**Amended 2026-12-26:** [ADR 0172](0172-remove-reauth-durable-device-sessions.md) removes re-authentication from the product; nothing decided here is built.

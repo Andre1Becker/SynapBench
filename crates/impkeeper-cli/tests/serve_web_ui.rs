@@ -12,7 +12,6 @@ use std::time::Duration;
 
 const PROJECT: &str = "project-a";
 const ENROLL_TOKEN: &str = "enroll-token-web-ui-4c1d9e7a";
-const OWNER_REAUTH: &str = "owner-reauth-web-ui-8a2f6b3c";
 const INDEX: &[u8] = b"<!doctype html><title>WEB_UI_INDEX_MARKER</title>";
 const SCRIPT: &[u8] = b"// WEB_UI_SCRIPT_MARKER\nexport {};\n";
 const TASKS: &str = "/api/v1/projects/project-a/tasks";
@@ -41,7 +40,6 @@ impl Fixture {
         fs::write(ui.join("index.html"), INDEX).expect("index");
         fs::write(ui.join("assets/app-1.js"), SCRIPT).expect("script");
         fs::write(base.join("enroll.token"), ENROLL_TOKEN).expect("token file");
-        fs::write(base.join("owner.reauth"), OWNER_REAUTH).expect("reauth file");
         Self { dir, ui }
     }
 
@@ -65,8 +63,7 @@ impl Fixture {
         command
             .args(["--api-allowed-origin", "http://localhost:1"])
             .args(["--api-audit-db", &self.path("audit.db")])
-            .args(["--api-enrollment-token-file", &self.path("enroll.token")])
-            .args(["--api-owner-reauth-file", &self.path("owner.reauth")]);
+            .args(["--api-enrollment-token-file", &self.path("enroll.token")]);
         command
     }
 
@@ -226,7 +223,7 @@ fn serve_web_ui_refuses_invalid_flags_and_bundles_before_opening_the_database() 
         command
     };
     let link = fixture.ui.join("assets/link.js");
-    std::os::unix::fs::symlink(fixture.path("owner.reauth"), &link).expect("symlink");
+    std::os::unix::fs::symlink(fixture.path("enroll.token"), &link).expect("symlink");
     assert_refused(loopback(), "api_ui_dir", &fixture);
     fs::remove_file(link).expect("remove link");
 
@@ -314,7 +311,7 @@ fn serve_web_ui_leaves_other_methods_and_traversal_attempts_unserved() {
         "/../web-ui-bundle/index.html",
         "/assets/../index.html",
         "/assets/%2e%2e/index.html",
-        "/%2e%2e/owner.reauth",
+        "/%2e%2e/enroll.token",
         "/assets%2fapp-1.js",
         "//index.html",
         "/assets//app-1.js",
@@ -325,7 +322,7 @@ fn serve_web_ui_leaves_other_methods_and_traversal_attempts_unserved() {
     ] {
         let response = service.get(path);
         assert_not_served(&response);
-        assert!(!response.text().contains(OWNER_REAUTH), "{path}");
+        assert!(!response.text().contains("enroll.token"), "{path}");
     }
 }
 

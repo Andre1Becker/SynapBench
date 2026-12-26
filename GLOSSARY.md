@@ -124,8 +124,8 @@ A saved arrangement of the same interface views (for example Focus, Workbench or
 **Mobile companion**:
 A pure-client phone app that observes and controls tasks through the authenticated API. It holds no execution runtime, task authority, provider credentials or secret material.
 
-**Fresh reauthentication**:
-An owner proof produced for a specific critical action inside the 120-second freshness window and bound to the device session. A local device unlock alone is not a fresh reauthentication.
+**Paired device**:
+A browser or client that enrolled once with a one-time token and keeps its session until it is revoked or unused for 30 days. Its authenticated owner session is the owner proof for every action; there is no re-authentication (Round 32).
 _Avoid_: re-login, biometric unlock
 
 **Achievement**:

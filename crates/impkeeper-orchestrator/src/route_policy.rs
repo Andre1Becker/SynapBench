@@ -94,8 +94,8 @@ fn consume_pin_approval(
         Err(ApprovalError::MaterialChange) => {
             Err(OrchestratorError::Failover("pin_approval_mismatch"))
         }
-        Err(ApprovalError::ReauthRequired) => {
-            Err(OrchestratorError::Failover("pin_approval_reauth"))
+        Err(ApprovalError::OwnerProofRequired) => {
+            Err(OrchestratorError::Failover("pin_approval_owner_proof"))
         }
         Err(ApprovalError::NotPending)
         | Err(ApprovalError::NotApproved)

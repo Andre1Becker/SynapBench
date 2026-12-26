@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(browser.upload_count(), 0);
 
         let owner = crate::approvals::OwnerPrincipal::owner();
-        let proof = crate::approvals::ReauthProof::from_authenticated_session(&owner, "s", 1000);
+        let proof = crate::approvals::OwnerProof::from_authenticated_session(&owner, "s", 1000);
         approvals
             .approve(&id, &scope, "owner", Some(&proof))
             .unwrap();
@@ -382,7 +382,7 @@ mod tests {
         };
         let id = approvals.submit(scope.clone(), None, one_time).unwrap();
         let owner = crate::approvals::OwnerPrincipal::owner();
-        let proof = crate::approvals::ReauthProof::from_authenticated_session(&owner, "s", 1000);
+        let proof = crate::approvals::OwnerProof::from_authenticated_session(&owner, "s", 1000);
         approvals
             .approve(&id, &scope, "owner", Some(&proof))
             .unwrap();

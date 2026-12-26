@@ -325,7 +325,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string(&result)?);
         }
         Command::Extension(args) => {
-            let result = extension_command::run(&args)?;
+            let result = extension_command::run(&args).map_err(|label| match label {
+                // The only rule behind this label is a revoked scope.
+                "extension_scope_restricted" => {
+                    "extension_scope_restricted: this extension version is revoked"
+                }
+                label => label,
+            })?;
             println!("{}", serde_json::to_string(&result)?);
         }
         Command::Certificate(args) => {

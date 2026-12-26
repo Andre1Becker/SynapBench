@@ -10,12 +10,11 @@
  * approval decisions bound to the expected scope hash, reads stored
  * route-scope settings on demand and sends confirmed exact-key route-scope
  * set/clear and pin-approval requests, each after an explicit confirmation,
- * and records an owner reauthentication with the secret kept only in the
- * request body, never in a URL or storage; it never creates approvals, writes
+ * and reads and revokes the pairing of this browser; it never creates approvals, writes
  * pause and never renders payload free text: activity labels come from the
  * shared whitelist in `activity.ts`. The signed replay cursor of one task is
  * retained in local storage per project and task (never the enrollment token,
- * CSRF token, session cookie or reauthentication secret) and restored on an
+ * CSRF token or session cookie) and restored on an
  * explicit connect or reload so the stored event stream resumes without gaps
  * or duplicates.
  */
@@ -30,7 +29,7 @@ import {
 } from './events';
 import { legacyStorageKey, readWithLegacyTakeover, removeLegacyStorageKey } from './storage';
 
-export const LIVE_PRODUCT_API_CONTRACT_VERSION = 17;
+export const LIVE_PRODUCT_API_CONTRACT_VERSION = 18;
 export const LIVE_TASK_LIST_LIMIT = 256;
 export const LIVE_TASK_KEYS = [
   'task_id',
@@ -56,7 +55,6 @@ export const LIVE_EVENT_KEYS = [
 export const LIVE_FRAME_KEYS = ['contract_version', 'cursor', 'event'] as const;
 export const LIVE_RESYNC_KEYS = ['contract_version', 'error', 'min_seq'] as const;
 export const LIVE_WRITE_RESPONSE_KEYS = ['contract_version', 'task'] as const;
-export const LIVE_REAUTH_KEYS = ['reauthenticated'] as const;
 export const LIVE_RESUME_POLICIES = ['auto', 'manual'] as const;
 export type LiveResumePolicy = (typeof LIVE_RESUME_POLICIES)[number];
 export const LIVE_CONTROL_ACTIONS = ['pause', 'stop', 'cancel', 'resume'] as const;
@@ -315,13 +313,14 @@ export const LIVE_EXTENSION_DIGEST_CHARS = 64;
 
 export const LIVE_SOURCE_LABEL = 'Live product API';
 export const LIVE_ERROR_RESYNC_REQUIRED = 'resync_required';
-export const LIVE_ERROR_FRESH_REAUTH = 'fresh_reauth_required';
 export const LIVE_ERROR_ALREADY_EXISTS = 'task_already_exists';
 export const LIVE_ERROR_INVALID_BODY = 'invalid_body';
 export const LIVE_ERROR_VERSION_CONFLICT = 'version_conflict';
 export const LIVE_ERROR_INVALID_TRANSITION = 'invalid_transition';
 export const LIVE_ERROR_MISSING_CHECKPOINT = 'missing_checkpoint';
 export const LIVE_ERROR_CONTROL_BLOCKED = 'control_blocked';
+export const LIVE_ERROR_EMERGENCY_STOP_ACTIVE = 'emergency_stop_active';
+export const LIVE_ERROR_EMERGENCY_STOP_NOT_RELEASED = 'emergency_stop_not_released';
 export const LIVE_ERROR_INVALID_QUERY = 'invalid_query';
 export const LIVE_ERROR_SCOPE_MISMATCH = 'scope_mismatch';
 export const LIVE_ERROR_APPROVAL_EXPIRED = 'approval_expired';
@@ -332,10 +331,8 @@ export const LIVE_ERROR_PIN_APPROVAL_DENIED = 'pin_approval_denied';
 export const LIVE_ERROR_PIN_APPROVAL_EXPIRED = 'pin_approval_expired';
 export const LIVE_ERROR_PIN_APPROVAL_CONSUMED = 'pin_approval_consumed';
 export const LIVE_ERROR_PIN_APPROVAL_MISMATCH = 'pin_approval_mismatch';
-export const LIVE_ERROR_PIN_APPROVAL_REAUTH = 'pin_approval_reauth';
 export const LIVE_ERROR_PIN_APPROVAL_NOT_ONE_TIME = 'pin_approval_not_one_time';
 export const LIVE_ERROR_PIN_APPROVAL_LIMIT = 'pin_approval_limit';
-export const LIVE_REAUTH_SECRET_MAX_CHARS = 512;
 export const LIVE_GOAL_MAX_CHARS = 512;
 export const LIVE_PAYLOAD_INVALID = 'interface_live_payload';
 export const LIVE_CONTRACT_VERSION = 'interface_live_contract_version';
@@ -370,12 +367,10 @@ const ERROR_LABELS: Record<string, { status: number; kind: LiveErrorKind }> = {
   'session expired or revoked': { status: 401, kind: 'auth' },
   'invalid or already used enrollment token': { status: 401, kind: 'auth' },
   'too many authentication failures': { status: 429, kind: 'auth' },
-  'reauthentication failed': { status: 401, kind: 'auth' },
   'project not allowed': { status: 403, kind: 'denied' },
   route_not_allowed: { status: 403, kind: 'denied' },
   owner_required: { status: 403, kind: 'denied' },
   'csrf or origin check failed': { status: 403, kind: 'denied' },
-  fresh_reauth_required: { status: 403, kind: 'reauth' },
   cursor_binding_mismatch: { status: 403, kind: 'protocol' },
   not_found: { status: 404, kind: 'denied' },
   invalid_cursor: { status: 400, kind: 'protocol' },
@@ -387,6 +382,8 @@ const ERROR_LABELS: Record<string, { status: number; kind: LiveErrorKind }> = {
   invalid_transition: { status: 409, kind: 'protocol' },
   missing_checkpoint: { status: 409, kind: 'protocol' },
   control_blocked: { status: 409, kind: 'protocol' },
+  emergency_stop_active: { status: 409, kind: 'protocol' },
+  emergency_stop_not_released: { status: 409, kind: 'protocol' },
   scope_mismatch: { status: 409, kind: 'protocol' },
   approval_expired: { status: 409, kind: 'protocol' },
   result_unsupported: { status: 409, kind: 'protocol' },
@@ -398,14 +395,13 @@ const ERROR_LABELS: Record<string, { status: number; kind: LiveErrorKind }> = {
   pin_approval_expired: { status: 409, kind: 'protocol' },
   pin_approval_consumed: { status: 409, kind: 'protocol' },
   pin_approval_mismatch: { status: 409, kind: 'protocol' },
-  pin_approval_reauth: { status: 409, kind: 'protocol' },
   pin_approval_not_one_time: { status: 409, kind: 'protocol' },
   pin_approval_limit: { status: 409, kind: 'protocol' },
   source_unavailable: { status: 503, kind: 'unavailable' },
   emergency_stop_grant_revoke_failed: { status: 503, kind: 'unavailable' },
 };
 
-export type LiveErrorKind = 'auth' | 'denied' | 'protocol' | 'reauth' | 'unavailable';
+export type LiveErrorKind = 'auth' | 'denied' | 'protocol' | 'unavailable';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -608,36 +604,6 @@ export function parseLiveSubmitResponse(
   return task;
 }
 
-/** Parses the owner reauthentication response (`{"reauthenticated":true}`). */
-export function parseLiveReauthResponse(input: unknown): ParseResult<true> {
-  if (
-    !isRecord(input) ||
-    !hasExactKeys(input, LIVE_REAUTH_KEYS) ||
-    input.reauthenticated !== true
-  ) {
-    return { ok: false, label: LIVE_PAYLOAD_INVALID };
-  }
-  return { ok: true, value: true };
-}
-
-/** Validates a reauthentication secret before it is sent to the server. */
-export function isLiveReauthSecret(value: unknown): value is string {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > LIVE_REAUTH_SECRET_MAX_CHARS
-  ) {
-    return false;
-  }
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /**
  * True for any Unicode Cc control character (C0, DEL or C1), including LF and
  * tab, or the U+2028/U+2029 line/paragraph separators. Unicode Cf format
@@ -819,8 +785,6 @@ export function liveErrorLabel(error: string): string {
       return 'Enrollment token not accepted (wrong or already used)';
     case 'too many authentication failures':
       return 'Too many authentication attempts';
-    case 'reauthentication failed':
-      return 'Reauthentication failed';
     case 'project not allowed':
       return 'Project not allowed';
     case 'route_not_allowed':
@@ -829,8 +793,6 @@ export function liveErrorLabel(error: string): string {
       return 'Owner session required';
     case 'csrf or origin check failed':
       return 'Origin or CSRF check failed';
-    case 'fresh_reauth_required':
-      return 'Fresh reauthentication required';
     case 'invalid_body':
     case 'malformed json':
       return 'Request body rejected';
@@ -843,7 +805,11 @@ export function liveErrorLabel(error: string): string {
     case 'missing_checkpoint':
       return 'No retained checkpoint for this task';
     case 'control_blocked':
-      return 'Blocked by a task control guard';
+      return 'Refused by a safety guard of this task (for example loop, drift or budget limits)';
+    case 'emergency_stop_active':
+      return 'Blocked: the emergency stop is active. Release the emergency stop first.';
+    case 'emergency_stop_not_released':
+      return 'Blocked: the emergency stop halted this task and the release did not include it';
     case 'invalid_query':
       return 'Request query rejected';
     case 'scope_mismatch':
@@ -866,8 +832,6 @@ export function liveErrorLabel(error: string): string {
       return 'Pin approval was already consumed';
     case 'pin_approval_mismatch':
       return 'Pin approval does not match this change';
-    case 'pin_approval_reauth':
-      return 'Fresh reauthentication required for pin approval';
     case 'pin_approval_not_one_time':
       return 'Pin approval is not one-time';
     case 'pin_approval_limit':
@@ -1224,6 +1188,95 @@ export async function enrollLiveDevice(input: {
   return parseLiveEnrollment(body.value);
 }
 
+export interface LivePairedSession {
+  session_id: string;
+  csrf_token: string;
+  projects: string[];
+}
+
+/**
+ * Asks whether this browser is already paired (`GET /api/v1/auth/session`,
+ * answered to the service's own page only). The CSRF token is kept in memory.
+ */
+export async function fetchLivePairedSession(input: {
+  apiBase: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ParseResult<LivePairedSession>> {
+  const base = validateLiveApiBase(input.apiBase);
+  if (!base.ok) {
+    return base;
+  }
+  let response: Response;
+  try {
+    response = await (input.fetchImpl ?? fetch)(apiPath(base.value, '/api/v1/auth/session'), {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+  } catch {
+    return { ok: false, label: 'network_error' };
+  }
+  const body = await readJsonBody(response);
+  const value = body.ok ? body.value : null;
+  if (
+    response.status !== 200 ||
+    !isRecord(value) ||
+    !hasExactKeys(value, ['session_id', 'csrf_token', 'projects']) ||
+    typeof value.session_id !== 'string' ||
+    value.session_id.length === 0 ||
+    typeof value.csrf_token !== 'string' ||
+    !/^[A-Za-z0-9._-]{8,256}$/.test(value.csrf_token) ||
+    !Array.isArray(value.projects) ||
+    !value.projects.every((project) => typeof project === 'string')
+  ) {
+    return { ok: false, label: LIVE_PAYLOAD_INVALID };
+  }
+  return {
+    ok: true,
+    value: {
+      session_id: value.session_id,
+      csrf_token: value.csrf_token,
+      projects: value.projects as string[],
+    },
+  };
+}
+
+/** Revokes this device's pairing (`POST /api/v1/auth/revoke-session`). */
+export async function revokeLiveSession(input: {
+  apiBase: string;
+  sessionId: string;
+  csrfToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ParseResult<true>> {
+  const base = validateLiveApiBase(input.apiBase);
+  if (!base.ok) {
+    return base;
+  }
+  let response: Response;
+  try {
+    response = await (input.fetchImpl ?? fetch)(
+      apiPath(base.value, '/api/v1/auth/revoke-session'),
+      {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': input.csrfToken,
+        },
+        body: JSON.stringify({ session_id: input.sessionId }),
+      },
+    );
+  } catch {
+    return { ok: false, label: 'network_error' };
+  }
+  // 401: the service already refuses this session, so nothing is left to revoke.
+  return response.status === 200 || response.status === 401
+    ? { ok: true, value: true }
+    : { ok: false, label: LIVE_PAYLOAD_INVALID };
+}
+
 type JsonBodyResult = { ok: true; value: unknown } | { ok: false; label: string };
 
 export interface LiveToolReport {
@@ -1398,50 +1451,6 @@ function mapLiveWriteFailure(status: number, body: JsonBodyResult): { ok: false;
     ok: false,
     label: mapped.value.kind === 'resync' ? LIVE_PAYLOAD_INVALID : mapped.value.error,
   };
-}
-
-/**
- * Records a fresh owner reauthentication (`POST /api/v1/auth/reauth`) with the
- * session CSRF token in the header. The secret travels only in the exact-key
- * JSON body, is never placed in a URL or storage, and the helper performs
- * exactly one request per explicit user action (no automatic retry).
- */
-export async function reauthLiveOwner(input: {
-  apiBase: string;
-  csrfToken: string;
-  secret: string;
-  fetchImpl?: typeof fetch;
-}): Promise<ParseResult<true>> {
-  const base = validateLiveApiBase(input.apiBase);
-  if (!base.ok) {
-    return base;
-  }
-  if (input.csrfToken.length === 0 || !isLiveReauthSecret(input.secret)) {
-    return { ok: false, label: LIVE_PAYLOAD_INVALID };
-  }
-  let response: Response;
-  try {
-    response = await (input.fetchImpl ?? fetch)(apiPath(base.value, '/api/v1/auth/reauth'), {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': input.csrfToken,
-      },
-      body: JSON.stringify({ password: input.secret }),
-    });
-  } catch {
-    return { ok: false, label: 'network_error' };
-  }
-  const body = await readJsonBody(response);
-  if (!response.ok) {
-    return mapLiveWriteFailure(response.status, body);
-  }
-  if (response.status !== 200 || !body.ok) {
-    return { ok: false, label: LIVE_PAYLOAD_INVALID };
-  }
-  return parseLiveReauthResponse(body.value);
 }
 
 /**

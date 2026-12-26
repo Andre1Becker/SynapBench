@@ -19,7 +19,7 @@ use impkeeper_orchestrator::{
     ExtensionReviewRequest, InstallScope, InstallState, InstallTarget, Orchestrator,
     OrchestratorError, ScopeContext, ScopeRef, extension_approval_scope,
 };
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 
 /// Pinned anthropics/skills c82f95bc9d46711013adb11f692bcd915f559ce0,
 /// `skills/mcp-builder`: every published file with its SHA-256.
@@ -138,7 +138,7 @@ fn approve(
     let scope = extension_approval_scope(binding);
     let id = store.submit(scope.clone(), None, false).expect("submit");
     let principal = reject_model_authority("owner").expect("owner");
-    let proof = ReauthProof::from_authenticated_session(&principal, "probe-session", NOW);
+    let proof = OwnerProof::from_authenticated_session(&principal, "probe-session", NOW);
     store
         .approve(&id, &scope, "owner", Some(&proof))
         .expect("approve");

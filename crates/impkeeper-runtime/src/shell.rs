@@ -687,7 +687,7 @@ mod tests {
         let id = store.submit(scope.clone(), None, true).expect("submit");
         let principal =
             impkeeper_security::approvals::reject_model_authority("owner").expect("owner");
-        let proof = impkeeper_security::approvals::ReauthProof::from_authenticated_session(
+        let proof = impkeeper_security::approvals::OwnerProof::from_authenticated_session(
             &principal, "session", 1000,
         );
         store
@@ -893,11 +893,11 @@ mod tests {
             })
         ));
 
-        // High-assurance approval (fresh reauthentication proof) passes the
+        // High-assurance approval (owner proof) passes the
         // gate and reaches dispatch.
         let principal =
             impkeeper_security::approvals::reject_model_authority("owner").expect("owner");
-        let proof = impkeeper_security::approvals::ReauthProof::from_authenticated_session(
+        let proof = impkeeper_security::approvals::OwnerProof::from_authenticated_session(
             &principal, "session", 1000,
         );
         store

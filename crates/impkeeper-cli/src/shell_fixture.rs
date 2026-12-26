@@ -13,7 +13,7 @@ use impkeeper_runtime::shell::{
     SHELL_CONTRACT_VERSION, SHELL_TOOL, ShellConfig, ShellReport, ShellStep, run_shell,
 };
 use impkeeper_security::approvals::{
-    ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof, reject_model_authority,
+    ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_security::policy::{PolicyEngine, Profile, ProjectPolicy, RiskTier};
 use serde_json::{Value, json};
@@ -172,7 +172,7 @@ fn approved_store(
     let store = ApprovalStore::new(Box::new(SharedClock(fixed.clone())));
     let id = store.submit(scope.clone(), None, true)?;
     let principal = reject_model_authority("owner")?;
-    let proof = ReauthProof::from_authenticated_session(
+    let proof = OwnerProof::from_authenticated_session(
         &principal,
         "fixture-session",
         fixed.now_unix_seconds(),

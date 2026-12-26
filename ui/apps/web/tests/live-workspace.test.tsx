@@ -106,7 +106,7 @@ function goldenFrameBlocks(): { first: string; second: string; third: string } {
   ) as { contract_version: number; cursor: string; event: Record<string, unknown> };
   const thirdEvent = { ...payload.event, seq: 3, state_version: 3 };
   const third = `id: 3\nevent: task_event\ndata: ${JSON.stringify({
-    contract_version: 17,
+    contract_version: 18,
     cursor: 'v1.synthetic-cursor-frame-3',
     event: thirdEvent,
   })}\n\n`;
@@ -218,9 +218,6 @@ describe('live product API workspace', () => {
     let activate = () => jsonResponse(503, { error: 'source_unavailable' });
     const base = apiHarness(() => streamResponse([], true));
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth!.body);
-      }
       if (url.endsWith('/api/v1/emergency-stop/release')) {
         throw new TypeError('network lost');
       }
@@ -334,7 +331,7 @@ describe('live product API workspace', () => {
     );
     expect(screen.getByTestId('live-tag').textContent).toContain('Live product API');
     expect(container.textContent).not.toContain('Local simulation');
-    expect(calls).toHaveLength(0);
+    expect(calls.filter((call) => !call.url.endsWith('/auth/session'))).toHaveLength(0);
 
     connectForm();
     await settle();
@@ -407,7 +404,8 @@ describe('live product API workspace', () => {
     for (const call of calls) {
       const pathname = call.url.split('?')[0]!;
       expect(
-        pathname === '/api/v1/auth/enroll' ||
+        pathname === '/api/v1/auth/session' ||
+          pathname === '/api/v1/auth/enroll' ||
           pathname === `/api/v1/projects/${golden.project_id}/tasks` ||
           pathname === `/api/v1/projects/${golden.project_id}/tasks/${golden.task_id}/events`,
         call.url,
@@ -637,10 +635,9 @@ describe('live product API workspace', () => {
     expect(screen.getByTestId('live-error').textContent).toContain('interface_live_api_base');
   });
 
-  it('submits a task only after review and confirmation with fresh owner reauthentication', async () => {
+  it('submits a task only after review and confirmation without any password', async () => {
     const storage = memoryStorage();
     const calls: Call[] = [];
-    const reauthResponses = [jsonResponse(200, golden.write.reauth_success!.body)];
     const submitResponses = [jsonResponse(201, golden.write.submit_created!.body)];
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
       calls.push({ url, init });
@@ -650,9 +647,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return reauthResponses.shift()!;
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -675,40 +669,10 @@ describe('live product API workspace', () => {
     );
     connectForm();
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect(screen.getByTestId('live-reauth-state').textContent).toContain('Not reauthenticated');
     const postsBefore = calls.filter((call) => call.init.method === 'POST').length;
     expect(postsBefore).toBe(1);
 
-    // An empty or invalid secret never reaches the network.
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    await settle();
-    expect(screen.getByTestId('live-write-error').textContent).toContain(
-      'Enter the owner reauthentication secret',
-    );
-    expect(calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'))).toHaveLength(0);
-
-    const secret = 'owner-reauth-fixture-secret';
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: secret },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    await settle();
-    const reauthCalls = calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'));
-    expect(reauthCalls).toHaveLength(1);
-    expect(reauthCalls[0]!.init.method).toBe('POST');
-    expect(reauthCalls[0]!.init.credentials).toBe('same-origin');
-    expect((reauthCalls[0]!.init.headers as Record<string, string>)['X-CSRF-Token']).toBe(CSRF);
-    expect(JSON.parse(String(reauthCalls[0]!.init.body))).toEqual({ password: secret });
-    expect(reauthCalls[0]!.url).not.toContain(secret);
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-    expect(screen.getByTestId('live-reauth-state').textContent).toContain(
-      'Fresh reauthentication recorded',
-    );
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
-    expect(document.body.textContent).not.toContain(secret);
-    expect(document.body.innerHTML).not.toContain(secret);
-    expect(JSON.stringify(storage.map)).not.toContain(secret);
+    expect(document.querySelector('input[type="password"]')).toBeNull();
 
     // Review opens the confirmation; nothing is submitted until confirmed.
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
@@ -725,17 +689,17 @@ describe('live product API workspace', () => {
     expect(screen.getByTestId('live-submit-confirm-panel').textContent).toContain(
       'inspect the failing report',
     );
-    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(2);
+    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(1);
     fireEvent.click(screen.getByTestId('live-submit-close'));
     expect(screen.queryByTestId('live-submit-confirm-panel')).toBeNull();
-    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(2);
+    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(1);
 
     // Invalid task id is refused client-side without a request.
     fireEvent.change(screen.getByTestId('live-task-id-input'), { target: { value: 'bad id' } });
     fireEvent.click(screen.getByTestId('live-submit-review'));
     expect(screen.queryByTestId('live-submit-confirm-panel')).toBeNull();
     expect(screen.getByTestId('live-write-error').textContent).toContain('Enter a task id');
-    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(2);
+    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(1);
 
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
       target: { value: 'task-gamma' },
@@ -778,7 +742,7 @@ describe('live product API workspace', () => {
         'Goal must not contain control characters',
       );
     }
-    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(2);
+    expect(calls.filter((call) => call.init.method === 'POST')).toHaveLength(1);
     fireEvent.change(screen.getByTestId('live-goal-input'), {
       target: { value: 'inspect the failing report' },
     });
@@ -818,7 +782,6 @@ describe('live product API workspace', () => {
     fireEvent.click(screen.getByTestId('live-disconnect'));
     connectForm();
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
   });
 
   it('surfaces failed goal draft clearing on confirm and disconnect', async () => {
@@ -844,9 +807,6 @@ describe('live product API workspace', () => {
           csrf_token: CSRF,
         });
       }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
-      }
       if (url.includes('/events')) {
         return streamResponse([], true);
       }
@@ -868,10 +828,6 @@ describe('live product API workspace', () => {
     );
     connectForm();
     await settle();
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
       target: { value: 'task-gamma' },
@@ -904,11 +860,11 @@ describe('live product API workspace', () => {
     );
   });
 
-  it('keeps refusals visible without losing input, clears reauth and never retries', async () => {
+  it('keeps refusals visible without losing input, never retries', async () => {
     const storage = memoryStorage();
     const calls: Call[] = [];
     let submitResponse: () => ReturnType<typeof jsonResponse> = () =>
-      jsonResponse(403, golden.write.submit_before_reauth!.body);
+      jsonResponse(409, { error: 'emergency_stop_active' });
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
       calls.push({ url, init });
       if (url.endsWith('/api/v1/auth/enroll')) {
@@ -917,9 +873,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -942,16 +895,8 @@ describe('live product API workspace', () => {
     );
     connectForm();
     await settle();
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
 
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-pending-secret' },
-    });
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
       target: { value: 'task-gamma' },
     });
@@ -962,10 +907,8 @@ describe('live product API workspace', () => {
     fireEvent.click(screen.getByTestId('live-submit-confirm'));
     await settle(60);
     expect(screen.getByTestId('live-write-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect((screen.getByTestId('live-task-id-input') as HTMLInputElement).value).toBe('task-gamma');
     expect((screen.getByTestId('live-goal-input') as HTMLInputElement).value).toBe(
       'inspect the failing report',
@@ -980,18 +923,12 @@ describe('live product API workspace', () => {
     expect(screen.queryByTestId('live-task-task-gamma')).toBeNull();
 
     // Duplicate task id keeps the refusal label and the existing list.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     submitResponse = () => jsonResponse(409, golden.write.submit_duplicate!.body);
     fireEvent.click(screen.getByTestId('live-submit-review'));
     fireEvent.click(screen.getByTestId('live-submit-confirm'));
     await settle(60);
     expect(screen.getByTestId('live-write-error').textContent).toContain('Task already exists');
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     expect(screen.queryByTestId('live-task-task-gamma')).toBeNull();
     expect(
       screen.getAllByTestId(/^live-task-task-/).map((node) => node.getAttribute('data-testid')),
@@ -1017,77 +954,6 @@ describe('live product API workspace', () => {
     ).toHaveLength(3);
   });
 
-  it('reports failed reauthentication, refuses invalid secret format and sends one request per activation', async () => {
-    const storage = memoryStorage();
-    const calls: Call[] = [];
-    let reauthMode: 'fail' | 'pending' = 'fail';
-    let resolvePending: ((response: unknown) => void) | null = null;
-    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
-      calls.push({ url, init });
-      if (url.endsWith('/api/v1/auth/enroll')) {
-        return jsonResponse(200, {
-          session_id: 'session-2',
-          cookie_value: 'tok-2',
-          csrf_token: CSRF,
-        });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        if (reauthMode === 'pending') {
-          return await new Promise<unknown>((resolve) => {
-            resolvePending = resolve;
-          });
-        }
-        return jsonResponse(401, golden.write.reauth_wrong_secret!.body);
-      }
-      if (url.includes('/events')) {
-        return streamResponse([], true);
-      }
-      return jsonResponse(200, golden.task_list);
-    }) as unknown as typeof fetch;
-    render(
-      <LiveWorkspace
-        storage={storage}
-        fetchImpl={fetchImpl}
-        sleepImpl={async () => {}}
-        initialProject={golden.project_id}
-      />,
-    );
-    connectForm();
-    await settle();
-
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'bad\tsecret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    expect(screen.getByTestId('live-write-error').textContent).toContain(
-      '1-512 characters without control characters',
-    );
-    expect(calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'))).toHaveLength(0);
-
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'wrong-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    await settle();
-    expect(screen.getByTestId('live-write-error').textContent).toContain('Reauthentication failed');
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe(
-      'wrong-secret',
-    );
-    expect(calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'))).toHaveLength(1);
-
-    reauthMode = 'pending';
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    await settle();
-    expect(calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'))).toHaveLength(2);
-    resolvePending!(jsonResponse(200, golden.write.reauth_success!.body));
-    await settle();
-    expect(calls.filter((call) => call.url.endsWith('/api/v1/auth/reauth'))).toHaveLength(2);
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
-  });
-
   it('keeps the 256-entry list window authoritative for a submitted task beyond the cap', async () => {
     const storage = memoryStorage();
     const calls: Call[] = [];
@@ -1103,14 +969,14 @@ describe('live product API workspace', () => {
       updated_at: 1767225600,
     });
     const fullList = {
-      contract_version: 17,
+      contract_version: 18,
       project_id: golden.project_id,
       truncated: false,
       tasks: Array.from({ length: 256 }, (_, index) =>
         task(`task-${String(index).padStart(3, '0')}`),
       ),
     };
-    const created = { contract_version: 17, task: task('task-zzz') };
+    const created = { contract_version: 18, task: task('task-zzz') };
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
       calls.push({ url, init });
       if (url.endsWith('/api/v1/auth/enroll')) {
@@ -1119,9 +985,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -1144,10 +1007,6 @@ describe('live product API workspace', () => {
     );
     connectForm();
     await settle();
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
       target: { value: 'task-zzz' },
@@ -1172,9 +1031,7 @@ describe('live product API workspace', () => {
     const storage = memoryStorage();
     const calls: Call[] = [];
     let enrollCount = 0;
-    let holdReauth = false;
     let holdSubmit = false;
-    let reauthPending: ((response: unknown) => void) | null = null;
     let submitPending: ((response: unknown) => void) | null = null;
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
       calls.push({ url, init });
@@ -1185,14 +1042,6 @@ describe('live product API workspace', () => {
           cookie_value: `tok-${enrollCount}`,
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        if (holdReauth) {
-          return await new Promise<unknown>((resolve) => {
-            reauthPending = resolve;
-          });
-        }
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -1221,29 +1070,9 @@ describe('live product API workspace', () => {
     connectForm();
     await settle();
 
-    // A stale reauth success from the previous connection is ignored.
-    holdReauth = true;
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
-    await settle();
-    fireEvent.click(screen.getByTestId('live-disconnect'));
-    holdReauth = false;
-    connectForm();
-    await settle();
-    reauthPending!(jsonResponse(200, golden.write.reauth_success!.body));
-    await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-
     // A stale submission from the previous connection neither replaces the
     // new list nor selects a task in it.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     fireEvent.change(screen.getByTestId('live-task-id-input'), {
       target: { value: 'task-gamma' },
     });
@@ -1335,7 +1164,7 @@ describe('live product API workspace', () => {
     let controlCalls = 0;
     let controlResponse: () => ReturnType<typeof jsonResponse> = () =>
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -1349,9 +1178,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -1455,7 +1281,7 @@ describe('live product API workspace', () => {
     // The next gate takes the updated version from the merged summary.
     controlResponse = () =>
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.control_resume!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -1482,12 +1308,7 @@ describe('live product API workspace', () => {
 
     // Establish fresh reauthentication, then refuse with version_conflict:
     // selection, list and fresh state are kept.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     controlResponse = () => jsonResponse(409, golden.write.control_version_conflict!.body);
     fireEvent.click(screen.getByTestId('live-control-cancel'));
     fireEvent.click(screen.getByTestId('live-control-confirm'));
@@ -1496,34 +1317,27 @@ describe('live product API workspace', () => {
     expect(screen.getByTestId('live-control-error').textContent).toContain(
       'Task changed; reload required',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     expect(screen.getByTestId('live-task-task-alpha').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByTestId('live-task-task-alpha').textContent).toContain('Version 4');
     expect(
       screen.getAllByTestId(/^live-task-task-/).map((node) => node.getAttribute('data-testid')),
     ).toEqual(['live-task-task-alpha', 'live-task-task-beta']);
 
-    // A fresh_reauth_required refusal clears the reauthentication state and
-    // the typed secret.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-second-secret' },
-    });
-    controlResponse = () => jsonResponse(403, golden.write.control_before_reauth!.body);
+    // An active emergency stop is named as the cause.
+    controlResponse = () => jsonResponse(409, { error: 'emergency_stop_active' });
     fireEvent.click(screen.getByTestId('live-control-cancel'));
     fireEvent.click(screen.getByTestId('live-control-confirm'));
     await settle(60);
     expect(controlCalls).toBe(4);
     expect(screen.getByTestId('live-control-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(screen.getByTestId('live-task-task-alpha').getAttribute('aria-pressed')).toBe('true');
 
     for (const [key, label, expectedCalls] of [
       ['control_invalid_transition', 'Task status does not allow this action', 5],
       ['control_missing_checkpoint', 'No retained checkpoint for this task', 6],
-      ['control_blocked', 'Blocked by a task control guard', 7],
+      ['control_blocked', 'the emergency stop is active', 7],
       ['control_not_found', 'Not found', 8],
       ['control_invalid_body', 'Request body rejected', 9],
     ] as const) {
@@ -1577,7 +1391,7 @@ describe('live product API workspace', () => {
           });
         }
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           task: {
             ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
             task_id: 'task-alpha',
@@ -1610,7 +1424,7 @@ describe('live product API workspace', () => {
     await settle();
     controlPending!(
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -1663,7 +1477,7 @@ describe('live product API workspace', () => {
     expect(pendingCount).toBe(1);
     resolveDouble!(
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -1681,7 +1495,7 @@ describe('live product API workspace', () => {
     let controlCalls = 0;
     let enrollCount = 0;
     const stopBody = {
-      contract_version: 17,
+      contract_version: 18,
       task: {
         ...(golden.write.control_stop!.body as { task: Record<string, unknown> }).task,
         task_id: 'task-alpha',
@@ -1776,7 +1590,7 @@ describe('live product API workspace', () => {
     let steerCalls = 0;
     let steerResponse: () => ReturnType<typeof jsonResponse> = () =>
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -1790,9 +1604,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -1947,12 +1758,7 @@ describe('live product API workspace', () => {
       'expected version 3',
     );
     expect(screen.getByTestId('live-steer-confirm-text').textContent).toContain('from step 0');
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     steerResponse = () => jsonResponse(409, golden.write.steer_version_conflict!.body);
     fireEvent.click(screen.getByTestId('live-steer-confirm'));
     await settle(60);
@@ -1960,19 +1766,14 @@ describe('live product API workspace', () => {
     expect(screen.getByTestId('live-steer-error').textContent).toContain(
       'Task changed; reload required',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
     expect(screen.getByTestId('live-task-task-alpha').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByTestId('live-task-task-alpha').textContent).toContain('Version 3');
     expect(
       screen.getAllByTestId(/^live-task-task-/).map((node) => node.getAttribute('data-testid')),
     ).toEqual(['live-task-task-alpha', 'live-task-task-beta']);
 
-    // A fresh_reauth_required refusal clears the reauthentication state and
-    // the typed secret.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-second-secret' },
-    });
-    steerResponse = () => jsonResponse(403, golden.write.steer_before_reauth!.body);
+    // An active emergency stop is named as the cause.
+    steerResponse = () => jsonResponse(409, { error: 'emergency_stop_active' });
     fireEvent.change(screen.getByTestId('live-steer-note-input'), {
       target: { value: 'third steering note' },
     });
@@ -1981,10 +1782,8 @@ describe('live product API workspace', () => {
     await settle(60);
     expect(steerCalls).toBe(3);
     expect(screen.getByTestId('live-steer-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(screen.getByTestId('live-task-task-alpha').getAttribute('aria-pressed')).toBe('true');
 
     for (const [key, label, expectedCalls] of [
@@ -2026,9 +1825,6 @@ describe('live product API workspace', () => {
           csrf_token: CSRF,
         });
       }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
-      }
       if (url.includes('/events')) {
         return streamResponse([], true);
       }
@@ -2038,7 +1834,7 @@ describe('live product API workspace', () => {
       if (/\/tasks\/[^/]+\/steer$/.test(url)) {
         steerCalls += 1;
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           task: {
             ...(golden.write.steer_invalidated!.body as { task: Record<string, unknown> }).task,
             task_id: 'task-alpha',
@@ -2176,7 +1972,7 @@ describe('live product API workspace', () => {
           });
         }
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           task: {
             ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
             task_id: 'task-alpha',
@@ -2212,7 +2008,7 @@ describe('live product API workspace', () => {
     await settle();
     steerPending!(
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -2268,7 +2064,7 @@ describe('live product API workspace', () => {
     expect(pendingCount).toBe(1);
     resolveDouble!(
       jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         task: {
           ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
           task_id: 'task-alpha',
@@ -2287,7 +2083,7 @@ describe('live product API workspace', () => {
     let steerCalls = 0;
     let enrollCount = 0;
     const steeredBody = {
-      contract_version: 17,
+      contract_version: 18,
       task: {
         ...(golden.write.steer_success!.body as { task: Record<string, unknown> }).task,
         task_id: 'task-alpha',
@@ -2411,9 +2207,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -2607,27 +2400,18 @@ describe('live product API workspace', () => {
     expect(screen.getAllByTestId(/^live-approval-approval-\d+$/)).toHaveLength(2);
 
     // Fresh owner reauthentication precedes the remaining decision refusals.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
 
     // scope_mismatch, approval_expired and a decision invalid_transition keep
     // the list, the reauthentication state and the approval-specific text.
-    for (const [index, key, expectedText] of [
-      [0, 'approval_decision_scope_mismatch', 'Approval scope changed; reload required'],
-      [1, 'approval_decision_expired', 'Approval expired'],
-      [2, 'approval_decision_invalid_transition', 'Approval is no longer pending'],
+    for (const [key, expectedText] of [
+      ['approval_decision_scope_mismatch', 'Approval scope changed; reload required'],
+      ['approval_decision_expired', 'Approval expired'],
+      ['approval_decision_invalid_transition', 'Approval is no longer pending'],
     ] as const) {
       const record = golden.write[key]!;
       decisionResponse = () => jsonResponse(record.status, record.body);
       const before = decisionCalls;
-      const secret = `typed-secret-${index}`;
-      fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-        target: { value: secret },
-      });
       fireEvent.click(screen.getByTestId('live-approval-approve-approval-000003'));
       expect(screen.getByTestId('live-approval-confirm-text').textContent).toContain(
         hashOf('approval-000003'),
@@ -2641,31 +2425,18 @@ describe('live product API workspace', () => {
         expect(errorText).not.toContain('Task status does not allow this action');
       }
       expect(screen.queryByTestId('live-approval-status')).toBeNull();
-      expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-      expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe(
-        secret,
-      );
       expect(screen.getAllByTestId(/^live-approval-approval-\d+$/)).toHaveLength(2);
     }
 
-    // fresh_reauth_required clears the reauthentication state and typed secret.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-second-secret' },
-    });
-    decisionResponse = () =>
-      jsonResponse(
-        golden.write.approval_decision_before_reauth!.status,
-        golden.write.approval_decision_before_reauth!.body,
-      );
+    // An active emergency stop is named as the cause.
+    decisionResponse = () => jsonResponse(409, { error: 'emergency_stop_active' });
     fireEvent.click(screen.getByTestId('live-approval-deny-approval-000003'));
     fireEvent.click(screen.getByTestId('live-approval-confirm'));
     await settle();
     expect(decisionCalls).toBe(6);
     expect(screen.getByTestId('live-approval-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(screen.getAllByTestId(/^live-approval-approval-\d+$/)).toHaveLength(2);
 
     // Every decision refusal stays one request per explicit action (no retry).
@@ -2977,9 +2748,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-2',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -3333,7 +3101,7 @@ describe('live product API workspace', () => {
     fireEvent.click(screen.getByTestId('live-route-scope-load'));
     await settle();
     clearResponse = () =>
-      jsonResponse(200, { contract_version: 17, action: 'clear', setting: null });
+      jsonResponse(200, { contract_version: 18, action: 'clear', setting: null });
     fireEvent.click(screen.getByTestId('live-route-scope-clear-review'));
     fireEvent.click(screen.getByTestId('live-route-scope-clear-confirm'));
     await settle();
@@ -3400,7 +3168,7 @@ describe('live product API workspace', () => {
     pinResponse = () => {
       const body = pinBody as { contract_version: number; approval: Record<string, unknown> };
       return jsonResponse(200, {
-        contract_version: 17,
+        contract_version: 18,
         approval: {
           ...body.approval,
           parameters: {
@@ -3449,15 +3217,7 @@ describe('live product API workspace', () => {
 
     // Refusals show fixed labels with the listing unchanged; pin refusals keep
     // the fresh reauthentication state and typed secret.
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-pin-secret' },
-    });
     setResponse = () =>
       jsonResponse(
         golden.write.route_scope_pin_required!.status,
@@ -3469,10 +3229,6 @@ describe('live product API workspace', () => {
     expect(routeScopeSetCalls).toBe(3);
     expect(screen.getByTestId('live-route-scope-error').textContent).toContain(
       'Pin change requires an approval',
-    );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe(
-      'typed-pin-secret',
     );
     expect(
       screen.getByTestId(`live-route-scope-setting-project-${golden.project_id}`),
@@ -3490,23 +3246,14 @@ describe('live product API workspace', () => {
       screen.getByTestId(`live-route-scope-setting-project-${golden.project_id}`),
     ).toBeTruthy();
 
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-second-secret' },
-    });
-    setResponse = () =>
-      jsonResponse(
-        golden.write.route_scope_before_reauth!.status,
-        golden.write.route_scope_before_reauth!.body,
-      );
+    setResponse = () => jsonResponse(409, { error: 'emergency_stop_active' });
     fireEvent.click(screen.getByTestId('live-route-scope-set-review'));
     fireEvent.click(screen.getByTestId('live-route-scope-set-confirm'));
     await settle();
     expect(routeScopeSetCalls).toBe(5);
     expect(screen.getByTestId('live-route-scope-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(
       screen.getByTestId(`live-route-scope-setting-project-${golden.project_id}`),
     ).toBeTruthy();
@@ -3548,7 +3295,7 @@ describe('live product API workspace', () => {
           return jsonResponse(200, setBody);
         }
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           project_id: golden.project_id,
           settings: [],
           truncated: false,
@@ -3608,7 +3355,7 @@ describe('live product API workspace', () => {
           });
         }
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           project_id: golden.project_id,
           settings: [],
           truncated: false,
@@ -3681,7 +3428,7 @@ describe('live product API workspace', () => {
           });
         }
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           project_id: golden.project_id,
           settings: [],
           truncated: false,
@@ -3774,9 +3521,6 @@ describe('live product API workspace', () => {
           cookie_value: 'tok-es',
           csrf_token: CSRF,
         });
-      }
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth_success!.body);
       }
       if (url.includes('/events')) {
         return streamResponse([], true);
@@ -3912,7 +3656,7 @@ describe('live product API workspace', () => {
     expect(emptyText).toContain('none');
     expect(emptyText).toContain('Every halted task stays halted.');
 
-    // Release refusals keep the state; fresh_reauth_required clears the state and secret.
+    // Release refusals keep the state.
     releaseResponse = () =>
       jsonResponse(409, golden.write.emergency_stop_release_version_conflict!.body);
     fireEvent.click(screen.getByTestId('live-emergency-release-confirm'));
@@ -3922,25 +3666,15 @@ describe('live product API workspace', () => {
       'Task changed; reload required',
     );
     expect(screen.getByTestId('live-emergency-active').textContent).toBe('Active');
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'owner-reauth-fixture-secret' },
-    });
-    fireEvent.click(screen.getByTestId('live-reauth-button'));
     await settle();
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('fresh');
-    releaseResponse = () => jsonResponse(403, golden.write.emergency_stop_before_reauth!.body);
-    fireEvent.change(screen.getByTestId('live-reauth-secret-input'), {
-      target: { value: 'typed-emergency-secret' },
-    });
+    releaseResponse = () => jsonResponse(409, { error: 'emergency_stop_active' });
     fireEvent.click(screen.getByTestId('live-emergency-review-release'));
     fireEvent.click(screen.getByTestId('live-emergency-release-confirm'));
     await settle(60);
     expect(releaseCalls).toBe(3);
     expect(screen.getByTestId('live-emergency-error').textContent).toContain(
-      'Fresh reauthentication required',
+      'the emergency stop is active',
     );
-    expect(screen.getByTestId('live-reauth-state').getAttribute('data-reauth')).toBe('none');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(screen.getByTestId('live-emergency-active').textContent).toBe('Active');
 
     // Activation refusal shows the fixed label and keeps the loaded state.
@@ -3950,7 +3684,7 @@ describe('live product API workspace', () => {
     await settle(60);
     expect(activateCalls).toBe(2);
     expect(screen.getByTestId('live-emergency-error').textContent).toContain(
-      'Blocked by a task control guard',
+      'Refused by a safety guard',
     );
     expect(screen.getByTestId('live-emergency-active').textContent).toBe('Active');
   });
@@ -4289,7 +4023,7 @@ describe('live product API workspace', () => {
       if (url.endsWith('/approvals/approval-000101/decision')) {
         decisionCalls += 1;
         return jsonResponse(200, {
-          contract_version: 17,
+          contract_version: 18,
           approval: decidedExtensionApproval,
         });
       }
@@ -4364,8 +4098,8 @@ describe('live cursor retention across reload', () => {
         initialProject={golden.project_id}
       />,
     );
-    // A reload makes no request until the explicit connect.
-    expect(calls).toHaveLength(0);
+    // A reload only asks whether the browser is paired; nothing streams until connected.
+    expect(calls.map((call) => call.url)).toEqual(['/api/v1/auth/session']);
     connectForm();
     await settle();
     const streamCall = calls.find((call) => call.url.includes('/events'))!;
@@ -4409,7 +4143,7 @@ describe('live cursor retention across reload', () => {
         initialProject={golden.project_id}
       />,
     );
-    expect(calls).toHaveLength(0);
+    expect(calls.map((call) => call.url)).toEqual(['/api/v1/auth/session']);
     connectForm();
     await settle();
     expect(calls.find((call) => call.url.includes('/events'))!.url).not.toContain('cursor=');
@@ -4557,7 +4291,6 @@ describe('live cursor retention across reload', () => {
     const refusals: Array<[number, string]> = [
       [400, 'invalid_cursor'],
       [403, 'cursor_binding_mismatch'],
-      [403, 'fresh_reauth_required'],
       [400, 'invalid_query'],
     ];
     for (const [status, error] of refusals) {
@@ -4729,7 +4462,7 @@ describe('live cursor retention across reload', () => {
     const blocks = goldenFrameBlocks();
     storage.map.set(BETA_KEY, storedCursor('v1.beta-cursor'));
     const betaFrame = `id: 1\nevent: task_event\ndata: ${JSON.stringify({
-      contract_version: 17,
+      contract_version: 18,
       cursor: 'v1.beta-frame-1',
       event: {
         seq: 1,
@@ -4796,7 +4529,7 @@ describe('live cursor retention across reload', () => {
     storage.map.set(FIRST_KEY, storedCursor('v1.first-project-cursor'));
     storage.map.set(SECOND_KEY, storedCursor('v1.second-project-cursor'));
     const betaFrame = `id: 1\nevent: task_event\ndata: ${JSON.stringify({
-      contract_version: 17,
+      contract_version: 18,
       cursor: 'v1.beta-project-frame-1',
       event: {
         seq: 1,
@@ -4892,7 +4625,7 @@ describe('live stream anchoring', () => {
     payload: Record<string, unknown> = { project_id: golden.project_id, task_id: taskId },
   ): string {
     return `id: ${seq}\nevent: task_event\ndata: ${JSON.stringify({
-      contract_version: 17,
+      contract_version: 18,
       cursor: `v1.anchor-${taskId}-${seq}`,
       event: {
         seq,
@@ -5115,7 +4848,7 @@ describe('live stream anchoring', () => {
 
   const toolResult = (seq: number, report: unknown) =>
     jsonResponse(200, {
-      contract_version: 17,
+      contract_version: 18,
       project_id: golden.project_id,
       task_id: golden.task_id,
       seq,
@@ -5442,9 +5175,6 @@ describe('ended session on a second device', () => {
     const harness = apiHarness(() => streamResponse([], true));
     const posts: string[] = [];
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth!.body);
-      }
       if (url.endsWith('/tasks') && init.method === 'POST') {
         posts.push(url);
         return jsonResponse(401, { error: 'authentication required' });
@@ -5461,8 +5191,6 @@ describe('ended session on a second device', () => {
       await settle();
     };
     type('live-draft', 'note for later');
-    type('live-reauth-secret-input', 'owner-secret');
-    await click('live-reauth-button');
     type('live-task-id-input', 'task-new');
     type('live-goal-input', 'Cite the failing test.');
     await click('live-submit-review');
@@ -5475,7 +5203,6 @@ describe('ended session on a second device', () => {
       'Cite the failing test.',
     );
     expect((screen.getByTestId('live-draft') as HTMLTextAreaElement).value).toBe('note for later');
-    expect((screen.getByTestId('live-reauth-secret-input') as HTMLInputElement).value).toBe('');
     expect(screen.queryByTestId('live-submit-confirm')).toBeNull();
     expect(posts).toHaveLength(1);
   });
@@ -5612,9 +5339,6 @@ describe('ended session on a second device', () => {
     const harness = apiHarness(() => stream?.response ?? streamResponse([], true));
     const approvals = held();
     const fetchImpl = (async (url: string, init: RequestInit = {}) => {
-      if (url.endsWith('/api/v1/auth/reauth')) {
-        return jsonResponse(200, golden.write.reauth!.body);
-      }
       if (url.endsWith('/tasks') && init.method === 'POST') {
         return post();
       }
@@ -5626,8 +5350,6 @@ describe('ended session on a second device', () => {
     mount(fetchImpl);
     connectForm();
     await settle();
-    type('live-reauth-secret-input', 'owner-secret');
-    await click('live-reauth-button');
     type('live-task-id-input', 'task-new');
     type('live-goal-input', 'Cite the failing test.');
     await click('live-submit-review');
@@ -5654,7 +5376,7 @@ describe('ended session on a second device', () => {
     // The new connection is not held busy by the request of the old one.
     connectForm();
     await settle();
-    expect((screen.getByTestId('live-reauth-button') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('live-submit-review') as HTMLButtonElement).disabled).toBe(false);
   });
 
   it.each([
@@ -5699,5 +5421,110 @@ describe('ended session on a second device', () => {
     });
     await settle();
     expect(refresh().disabled).toBe(true);
+  });
+});
+
+describe('paired session', () => {
+  const paired = (fetchImpl: typeof fetch, calls: Call[]) =>
+    (async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith('/api/v1/auth/session')) {
+        calls.push({ url, init });
+        return jsonResponse(200, {
+          session_id: 'session-2',
+          csrf_token: CSRF,
+          projects: [golden.project_id],
+        });
+      }
+      if (url.endsWith('/api/v1/auth/revoke-session')) {
+        calls.push({ url, init });
+        return jsonResponse(200, { revoked: true });
+      }
+      return fetchImpl(url, init);
+    }) as unknown as typeof fetch;
+
+  it('reconnects a paired browser after a reload without a token or password', async () => {
+    const api = apiHarness(() => streamResponse([], true));
+    render(
+      <LiveWorkspace
+        storage={memoryStorage()}
+        fetchImpl={paired(api.fetchImpl, api.calls)}
+        sleepImpl={async () => {}}
+        initialProject={golden.project_id}
+      />,
+    );
+    await settle();
+    expect(screen.getByTestId('live-project').textContent).toBe(golden.project_id);
+    expect(api.calls.some((call) => call.url.endsWith('/api/v1/auth/enroll'))).toBe(false);
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it('reconnects with an empty token field after a disconnect', async () => {
+    const api = apiHarness(() => streamResponse([], true));
+    render(
+      <LiveWorkspace
+        storage={memoryStorage()}
+        fetchImpl={paired(api.fetchImpl, api.calls)}
+        sleepImpl={async () => {}}
+        initialProject={golden.project_id}
+      />,
+    );
+    await settle();
+    fireEvent.click(screen.getByTestId('live-disconnect'));
+    fireEvent.click(screen.getByTestId('live-connect'));
+    await settle();
+    expect(screen.getByTestId('live-project').textContent).toBe(golden.project_id);
+    expect(api.calls.some((call) => call.url.endsWith('/api/v1/auth/enroll'))).toBe(false);
+  });
+
+  it('unpairs only after a confirmation and returns to the connect form', async () => {
+    const api = apiHarness(() => streamResponse([], true));
+    render(
+      <LiveWorkspace
+        storage={memoryStorage()}
+        fetchImpl={paired(api.fetchImpl, api.calls)}
+        sleepImpl={async () => {}}
+        initialProject={golden.project_id}
+      />,
+    );
+    await settle();
+    const revokes = () => api.calls.filter((call) => call.url.endsWith('/auth/revoke-session'));
+    fireEvent.click(screen.getByTestId('live-unpair'));
+    expect(revokes()).toHaveLength(0);
+    fireEvent.click(screen.getByTestId('live-unpair-confirm'));
+    await settle();
+    expect(revokes()).toHaveLength(1);
+    expect(revokes()[0]!.init.body).toBe(JSON.stringify({ session_id: 'session-2' }));
+    expect(screen.getByTestId('live-token-input')).toBeTruthy();
+  });
+
+  it('leaves the workspace when unpairing finds the session already revoked', async () => {
+    const api = apiHarness(() => streamResponse([], true));
+    const inner = paired(api.fetchImpl, api.calls);
+    const fetchImpl = (async (url: string, init: RequestInit = {}) =>
+      url.endsWith('/api/v1/auth/revoke-session')
+        ? jsonResponse(401, { error: 'session expired or revoked' })
+        : inner(url, init)) as unknown as typeof fetch;
+    render(
+      <LiveWorkspace
+        storage={memoryStorage()}
+        fetchImpl={fetchImpl}
+        sleepImpl={async () => {}}
+        initialProject={golden.project_id}
+      />,
+    );
+    await settle();
+    fireEvent.click(screen.getByTestId('live-unpair'));
+    fireEvent.click(screen.getByTestId('live-unpair-confirm'));
+    await settle();
+    expect(screen.getByTestId('live-token-input')).toBeTruthy();
+    expect(screen.queryByTestId('live-error')).toBeNull();
+  });
+
+  it('keeps the connect form for a browser that is not paired', async () => {
+    const api = apiHarness(() => streamResponse([], true));
+    render(<LiveWorkspace storage={memoryStorage()} fetchImpl={api.fetchImpl} />);
+    await settle();
+    expect(screen.getByTestId('live-token-input')).toBeTruthy();
+    expect(screen.queryByTestId('live-error')).toBeNull();
   });
 });

@@ -264,6 +264,18 @@ impl TargetArgs {
             .collect())
     }
 
+    /// Refuses a version revoked for this project before anything is asked of
+    /// the owner or recorded.
+    fn refuse_revoked(&self, orch: &Orchestrator) -> Labelled<()> {
+        let revoked = orch
+            .extension_project_revoked(self.project(), &self.extension, &self.extension_version)
+            .map_err(storage_label)?;
+        if revoked {
+            return Err("extension_scope_restricted");
+        }
+        Ok(())
+    }
+
     fn availability(&self, orch: &Orchestrator) -> Labelled<Availability> {
         catalog(orch, self.project())?
             .into_iter()
@@ -438,6 +450,7 @@ fn request_approval(args: &RequestApprovalArgs) -> Labelled<Value> {
     let target = &args.target;
     let (path, orch) = open_read_only(&target.database.db)?;
     let record = target.install(&orch)?;
+    target.refuse_revoked(&orch)?;
     let binding = match args.operation {
         ApprovalOperation::Review => review_approval_binding(
             target.project(),
@@ -449,14 +462,7 @@ fn request_approval(args: &RequestApprovalArgs) -> Labelled<Value> {
         ApprovalOperation::Activate => {
             // A denied extension can never be activated: ask the owner nothing.
             if target.availability(&orch)? == Availability::Denied {
-                let revoked = target.activations(&orch)?.iter().any(|row| {
-                    row.scope.kind == ScopeKind::Project && row.state == ActivationState::Revoked
-                });
-                return Err(if revoked {
-                    "extension_scope_restricted"
-                } else {
-                    "extension_quarantined"
-                });
+                return Err("extension_quarantined");
             }
             activation_approval_binding(
                 target.project(),
@@ -514,6 +520,7 @@ fn review(args: &ApprovedArgs) -> Labelled<Value> {
     let (path, mut orch) = open_writable(&target.database.db)?;
     let store = open_approvals(&path)?;
     let record = target.install(&orch)?;
+    target.refuse_revoked(&orch)?;
     let review = orch
         .review_extension_permissions(
             &ExtensionReviewRequest {

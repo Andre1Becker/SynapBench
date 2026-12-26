@@ -57,7 +57,7 @@
 # Checks are printed as `ok  ` / `FAIL` lines on stderr; the script exits
 # non-zero if any check fails. The run directory stores the copied provider
 # stores, the run-local route copy, the run-local synthetic enrollment token
-# and owner re-authentication secret files (generated in the run directory,
+# file (generated in the run directory,
 # mode 0600, never printed), the service database, logs and observations.
 #
 # `fixed` line: the former known finding that approvals created before an
@@ -82,7 +82,7 @@ else
 fi
 
 help=$("$BIN" serve --help)
-for flag in --provider-route --api-write --api-enrollment-token-file --api-owner-reauth-file --worker; do
+for flag in --provider-route --api-write --api-enrollment-token-file --worker; do
   [[ $help == *"$flag"* ]] || {
     echo "rebuild first: cargo build -p impkeeper-cli --bins" >&2
     exit 1
@@ -197,14 +197,12 @@ with open(sys.argv[2], "w") as handle:
 PY
 
 # Run-local synthetic API boundary secrets (never printed, mode 0600).
-python3 - "$RUN/enroll.token" "$RUN/owner.reauth" <<'PY'
+python3 - "$RUN/enroll.token" <<'PY'
 import os, pathlib, secrets, sys
 
-enroll, reauth = (pathlib.Path(path) for path in sys.argv[1:3])
+enroll = pathlib.Path(sys.argv[1])
 enroll.write_text("enroll-" + secrets.token_hex(32))
-reauth.write_text("owner-" + secrets.token_hex(32))
 os.chmod(enroll, 0o600)
-os.chmod(reauth, 0o600)
 PY
 
 PID=""
@@ -257,7 +255,6 @@ trap cleanup EXIT
   --api-allowed-origin http://localhost:5173 \
   --api-audit-db "$RUN/audit.db" \
   --api-enrollment-token-file "$RUN/enroll.token" \
-  --api-owner-reauth-file "$RUN/owner.reauth" \
   --api-write --ask-read >"$RUN/serve.out" 2>"$RUN/serve.err" &
 PID=$!
 
@@ -691,19 +688,6 @@ try:
         "has_session_fields": True,
     }
 
-    reauth_statuses = []
-
-    def reauth():
-        password = (pathlib.Path(run) / "owner.reauth").read_text().strip()
-        status, body, _, _ = client.raw(
-            "POST", "/api/v1/auth/reauth", body={"password": password}
-        )
-        reauth_statuses.append(status)
-        expect(
-            status == 200 and body == {"reauthenticated": True},
-            f"owner reauth failed: {status}",
-        )
-
     # Route-scope read.
     status, body, _, _ = client.raw(
         "GET", f"/api/v1/projects/{project}/route-scope"
@@ -714,7 +698,6 @@ try:
     obs["control_flow"] = control_flow
 
     # Submit task-control and wait for the approval checkpoint.
-    reauth()
     status, body, raw, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks",
@@ -758,7 +741,6 @@ try:
     scope_hash = approvals[0]["scope_hash"]
 
     # Wrong scope hash is refused and leaves the approval pending.
-    reauth()
     wrong_hash = "0" * 64 if scope_hash != "0" * 64 else "1" * 64
     status, body, _, _ = client.raw(
         "POST",
@@ -812,7 +794,6 @@ try:
     }
 
     # Pause at a runner-supplied safe-point checkpoint.
-    reauth()
     checkpoint = {
         "step": 2,
         "goal": goal,
@@ -842,7 +823,6 @@ try:
     paused_version = paused["version"]
 
     # Approve the exact scope hash while paused, so nothing resumes early.
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/approvals/{approval_id}/decision",
@@ -862,7 +842,6 @@ try:
         "status": status,
         "error": body.get("error") if isinstance(body, dict) else None,
     }
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks/task-control/control",
@@ -881,7 +860,6 @@ try:
     # Finding flow: a task waits for approval before the emergency stop.
     finding_flow = {}
     obs["finding_flow"] = finding_flow
-    reauth()
     status, body, raw, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks",
@@ -938,7 +916,6 @@ try:
     }
 
     # Activate the emergency stop.
-    reauth()
     status, body, _, _ = client.raw(
         "POST", "/api/v1/emergency-stop", body={}
     )
@@ -959,7 +936,6 @@ try:
     ticks.cursor = stop_mark
 
     # Submit a task while the stop is active.
-    reauth()
     status, body, raw, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks",
@@ -972,7 +948,6 @@ try:
     }
 
     # Control resume is blocked while the stop is active.
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks/task-finding/control",
@@ -1027,7 +1002,6 @@ try:
     }
 
     # Stale release version is refused; the real release selects task-finding.
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         "/api/v1/emergency-stop/release",
@@ -1040,7 +1014,6 @@ try:
         "status": status,
         "error": body.get("error") if isinstance(body, dict) else None,
     }
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         "/api/v1/emergency-stop/release",
@@ -1099,7 +1072,6 @@ try:
     # Fixed by ADR 0160: the approval requested before the stop is stale
     # against the durable watermark; deciding it after release is refused
     # 409 emergency_stop_authority and changes no state.
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/approvals/{finding_approval_id}/decision",
@@ -1141,7 +1113,6 @@ try:
     if isinstance(activated_at, int):
         while int(time.time()) <= activated_at:
             time.sleep(0.05)
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/tasks/task-finding/control",
@@ -1180,7 +1151,6 @@ try:
     expect(fresh is not None, "no fresh post-stop approval for task-finding")
     fresh_id = fresh["approval_id"]
     fresh_hash = fresh["scope_hash"]
-    reauth()
     status, body, _, _ = client.raw(
         "POST",
         f"/api/v1/projects/{project}/approvals/{fresh_id}/decision",
@@ -1200,7 +1170,6 @@ try:
         "task-finding completion tick",
     )
     finding_flow["completed_tick"] = ran_summary(tick)
-    obs["reauth_statuses"] = reauth_statuses
 except Exception as error:  # noqa: BLE001
     obs["sequence_error"] = str(error)
 finally:
@@ -1354,7 +1323,7 @@ checks["route scope read returns the owner project listing"] = (
     seq_rc == 0
     and rs.get("status") == 200
     and sorted(rb.keys()) == ["contract_version", "project_id", "settings", "truncated"]
-    and rb.get("contract_version") == 17
+    and rb.get("contract_version") == 18
     and rb.get("project_id") == project
     and rb.get("settings") == []
     and rb.get("truncated") is False
@@ -1401,7 +1370,7 @@ checks[
     and inbox.get("status") == 200
     and sorted(inbox.get("wrapper_keys") or [])
     == ["approvals", "contract_version", "project_id", "truncated"]
-    and inbox.get("contract_version") == 17
+    and inbox.get("contract_version") == 18
     and inbox.get("project_id") == project
     and inbox.get("truncated") is False
     and inbox.get("count") == 1
@@ -1420,7 +1389,7 @@ checks[
     and after_wrong.get("count") == 1
     and after_wrong_first.get("status") == "pending"
     and approve.get("status") == 200
-    and approve.get("contract_version") == 17
+    and approve.get("contract_version") == 18
     and approved.get("status") == "approved"
     and str(approved.get("decided_by") or "").startswith("remote:")
 )
@@ -1485,7 +1454,7 @@ checks[
 ] = (
     seq_rc == 0
     and stop_activate.get("status") == 200
-    and stop_activate.get("contract_version") == 17
+    and stop_activate.get("contract_version") == 18
     and stop_state.get("active") is True
     and stop_state.get("version") == 1
     and stop_state.get("stop_epoch") == 1
@@ -1496,7 +1465,7 @@ checks[
     and stopped_task.get("version") == 2
     and stopped_submit.get("goal_in_response") is False
     and resume_stopped.get("status") == 409
-    and resume_stopped.get("error") == "control_blocked"
+    and resume_stopped.get("error") == "emergency_stop_active"
     and inbox_stop.get("status") == 200
     and inbox_stop.get("count") == 1
     and inbox_stop_first.get("task_id") == "task-finding"
@@ -1534,7 +1503,7 @@ checks["emergency stop release refuses a stale version and keeps the unselected 
     and release_stale.get("status") == 409
     and release_stale.get("error") == "version_conflict"
     and release.get("status") == 200
-    and release.get("contract_version") == 17
+    and release.get("contract_version") == 18
     and release_state.get("active") is False
     and release_state.get("version") == 2
     and release_state.get("stop_epoch") == 1
@@ -1571,7 +1540,7 @@ checks[
     and approve_after_error == "emergency_stop_authority"
     and approve_after.get("approval") is None
     and approve_fresh.get("status") == 200
-    and approve_fresh.get("contract_version") == 17
+    and approve_fresh.get("contract_version") == 18
     and approved_fresh.get("status") == "approved"
     and str(approved_fresh.get("decided_by") or "").startswith("remote:")
     and completed_finding.get("kind") == "ran"
@@ -1688,7 +1657,6 @@ try:
     broker_target = pathlib.Path(route_doc["broker_audit_db"])
     secrets = {
         (run_dir / "enroll.token").read_text().strip().encode(),
-        (run_dir / "owner.reauth").read_text().strip().encode(),
     }
     required_files = [
         run_dir / "serve.out",
@@ -1715,10 +1683,10 @@ try:
         data = path.read_bytes()
         if any(secret and secret in data for secret in secrets):
             clean = False
-    checks["run-local API token and reauth secret never appear in logs, observations or databases"] = clean
+    checks["run-local API token never appear in logs, observations or databases"] = clean
 except (OSError, ValueError, KeyError):
     checks[
-        "run-local API token and reauth secret never appear in logs, observations or databases"
+        "run-local API token never appear in logs, observations or databases"
     ] = False
 
 for name, ok in checks.items():

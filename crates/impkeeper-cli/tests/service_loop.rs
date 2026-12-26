@@ -217,7 +217,7 @@ fn cli_serve_seed_completes_prints_ticks_and_summary() {
     let summary = &lines[3];
     for (index, tick) in ticks.iter().enumerate() {
         assert_exact_keys(tick, &TICK_KEYS, "tick");
-        assert_eq!(tick["contract_version"], 34);
+        assert_eq!(tick["contract_version"], 35);
         assert_eq!(tick["tick"], index as i64 + 1);
     }
     let first = &ticks[0];
@@ -226,7 +226,7 @@ fn cli_serve_seed_completes_prints_ticks_and_summary() {
     assert_eq!(first["reason"], Value::Null);
     let runner = &first["runner"];
     assert_exact_keys(runner, &OUTCOME_KEYS, "runner outcome");
-    assert_eq!(runner["contract_version"], 34);
+    assert_eq!(runner["contract_version"], 35);
     assert_eq!(runner["outcome"], "completed");
     assert_eq!(runner["status"], "completed");
     assert_eq!(runner["answer"], ANSWER);
@@ -244,7 +244,7 @@ fn cli_serve_seed_completes_prints_ticks_and_summary() {
         assert_eq!(tick["runner"], Value::Null);
     }
     assert_exact_keys(summary, &SUMMARY_KEYS, "summary");
-    assert_eq!(summary["contract_version"], 34);
+    assert_eq!(summary["contract_version"], 35);
     assert_eq!(summary["stop_reason"], "tick_limit");
     assert_eq!(summary["ticks"], 3);
     assert_eq!(summary["completed"], 1);
@@ -405,7 +405,7 @@ fn cli_serve_restart_after_kill_resumes_without_task_arguments() {
     assert_eq!(first["kind"], "ran");
     assert_eq!(first["task_id"], TASK);
     let runner = &first["runner"];
-    assert_eq!(runner["contract_version"], 34);
+    assert_eq!(runner["contract_version"], 35);
     assert_eq!(runner["outcome"], "completed");
     assert_eq!(runner["answer"], ANSWER);
     assert_eq!(runner["provider_turns"], 1);

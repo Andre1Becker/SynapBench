@@ -173,5 +173,6 @@
 | [0169](0169-wp13-live-confirmed-tool-result.md) | Read the report citation of a confirmed effect through a typed, read-only product route addressed by event sequence and show it in the grouped live entry | proposed |
 | [0170](0170-wp13-live-ended-session.md) | End the live view's session on a refused session, keep drafts, never resubmit and flag a write with an unknown outcome | accepted |
 | [0171](0171-wp05-autonomous-read-and-approval-resume.md) | Approve the routine read-only report read by default (`--ask-read` opts out) and requeue an approval wait in the service loop once its exact-scope approval is granted | accepted |
+| [0172](0172-remove-reauth-durable-device-sessions.md) | Remove owner re-authentication and keep paired device sessions durable (hashed tokens, 30-day idle expiry, revocation) | accepted |
 | [0173](0173-pairing-and-worker-node-identity.md) | Pair phones by QR code and worker nodes by a short code with owner confirmation; worker nodes get an identity without owner rights and pin the server certificate | accepted |
 | [0174](0174-wp13-web-ui-bundle-package.md) | Package the built web bundle as a reproducible, unsigned `tar.gz` with licence texts and checksums, checked against a real `impkeeper serve` |

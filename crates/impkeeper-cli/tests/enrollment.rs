@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-const OWNER_REAUTH: &str = "owner-reauth-2b8d4f6a90";
 const ORIGIN: &str = "http://localhost:5173";
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
@@ -75,12 +74,12 @@ impl ServeProcess {
         self.lines.push(ready_line.clone());
         assert!(
             ready_line.starts_with(
-                "{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""
+                "{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""
             ),
             "ready line shape and key order: {ready_line}"
         );
         let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
-        assert_eq!(ready["contract_version"], 34);
+        assert_eq!(ready["contract_version"], 35);
         assert_eq!(ready["kind"], "product_api_ready");
         ready["address"]
             .as_str()
@@ -131,7 +130,6 @@ fn serve_args(
     root: &Path,
     audit_db: &Path,
     token_file: &Path,
-    reauth_file: &Path,
     stop_file: &Path,
 ) -> Vec<String> {
     vec![
@@ -164,8 +162,6 @@ fn serve_args(
         audit_db.display().to_string(),
         "--api-enrollment-token-file".into(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".into(),
-        reauth_file.display().to_string(),
     ]
 }
 
@@ -510,8 +506,6 @@ fn cli_enrollment_issue_show_reissue_drive_serve_enrollment_rotation() {
     let root = dir.path().join("project-a");
     copy_fixture_project("project-a", &root);
     let audit_db = dir.path().join("audit.db");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth");
     let empty_stop_one = dir.path().join("stop-one");
     let empty_stop_two = dir.path().join("stop-two");
     let token_file = dir.path().join("enroll.token");
@@ -526,14 +520,7 @@ fn cli_enrollment_issue_show_reissue_drive_serve_enrollment_rotation() {
     assert_eq!(shown["enrollment_token"], first_token.as_str());
 
     // First service process consumes the CLI-issued token.
-    let args = serve_args(
-        &db,
-        &root,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-        &empty_stop_one,
-    );
+    let args = serve_args(&db, &root, &audit_db, &token_file, &empty_stop_one);
     let mut serve = spawn_serve_process(&args);
     let address = serve.ready_address();
     let (status, body) = enroll(address, &first_token);
@@ -561,14 +548,7 @@ fn cli_enrollment_issue_show_reissue_drive_serve_enrollment_rotation() {
     assert_ne!(second_token, first_token);
     assert!(!stdout.contains(&second_token) && !stdout.contains(&first_token));
 
-    let args = serve_args(
-        &db,
-        &root,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-        &empty_stop_two,
-    );
+    let args = serve_args(&db, &root, &audit_db, &token_file, &empty_stop_two);
     let mut serve = spawn_serve_process(&args);
     let address = serve.ready_address();
     let (status, body) = enroll(address, &first_token);

@@ -10,7 +10,7 @@ use impkeeper_runtime::dryrun::{
     DryRunConfig, DryRunOutcome, DryRunReport, DryRunStep, run_dry_run,
 };
 use impkeeper_security::approvals::{
-    ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof, reject_model_authority,
+    ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_security::policy::{PolicyEngine, Profile, ProjectPolicy, RiskTier};
 use serde_json::{Value, json};
@@ -495,7 +495,7 @@ fn home_setup(
     };
     let approval_id = store.submit(scope.clone(), None, true)?;
     let principal = reject_model_authority("owner")?;
-    let proof = ReauthProof::from_authenticated_session(
+    let proof = OwnerProof::from_authenticated_session(
         &principal,
         "fixture-session",
         fixed.now_unix_seconds(),

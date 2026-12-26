@@ -17,7 +17,7 @@ use impkeeper_core::ids::DeterministicRandom;
 use impkeeper_core::redaction::Redactor;
 use impkeeper_orchestrator::{CatalogFilter, Orchestrator, ScopeContext};
 use impkeeper_providers::fixture_server::{FixtureResponse, FixtureServer};
-use impkeeper_security::approvals::{ApprovalStore, ReauthProof, reject_model_authority};
+use impkeeper_security::approvals::{ApprovalStore, OwnerProof, reject_model_authority};
 use impkeeper_storage::{Database, ExtensionAdvisoryRequest, ExtensionAdvisoryScope};
 use serde_json::{Value, json};
 
@@ -31,7 +31,6 @@ const ANSWER: &str = "`rejects_empty_name` failed at `src/validation.rs:27`.";
 const TOOL_TURN: &[u8] = include_bytes!("../../../fixtures/wp04/tool-turn.sse");
 const CITATION_TURN: &[u8] = include_bytes!("../../../fixtures/wp04/citation-turn.sse");
 const ENROLL_TOKEN: &str = "enroll-token-extension-cli";
-const OWNER_REAUTH: &str = "owner-reauth-extension-cli";
 const ORIGIN: &str = "http://localhost:5173";
 const BODY_CONTROL: &str = "LOCAL-SKILL-BODY-CONTROL-0008";
 const SCRIPT_CANARY: &str = "LOCAL-SKILL-SCRIPT-CANARY-0009";
@@ -172,7 +171,6 @@ impl Site {
             &dir.path().join("skill"),
         );
         fs::write(dir.path().join("enroll.token"), ENROLL_TOKEN).unwrap();
-        fs::write(dir.path().join("owner.reauth"), OWNER_REAUTH).unwrap();
         let db = dir.path().join("service.sqlite");
         Self {
             dir,
@@ -233,6 +231,12 @@ impl Site {
     /// Runs a command that must be refused. The complete stderr is compared,
     /// so a path, body or secret in the message fails the test.
     fn refused(&self, project: &str, command: &str, rest: &[&str], label: &str) {
+        let label = match label {
+            "extension_scope_restricted" => {
+                "extension_scope_restricted: this extension version is revoked"
+            }
+            other => other,
+        };
         let (code, stdout, stderr) = self.run(&self.db, project, command, rest);
         assert_eq!(
             (code, stdout.as_str(), stderr),
@@ -284,7 +288,7 @@ impl Site {
     fn approve(&self, id: &str) {
         let store = self.store();
         let scope = store.try_get(id).unwrap().unwrap().scope;
-        let proof = ReauthProof::from_authenticated_session(
+        let proof = OwnerProof::from_authenticated_session(
             &reject_model_authority("owner").unwrap(),
             "test-session",
             store.now_unix_seconds(),
@@ -419,8 +423,6 @@ impl Service {
             .arg(site.path("audit.db"))
             .arg("--api-enrollment-token-file")
             .arg(site.path("enroll.token"))
-            .arg("--api-owner-reauth-file")
-            .arg(site.path("owner.reauth"))
             .arg("--api-write")
             .env(SENTINEL_ENV, site.sentinel())
             .stdout(Stdio::piped())
@@ -439,7 +441,7 @@ impl Service {
         let ready: Value =
             serde_json::from_str(&lines.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
         assert_eq!(ready["kind"], "product_api_ready");
-        assert_eq!(ready["contract_version"], 34);
+        assert_eq!(ready["contract_version"], 35);
         let mut service = Self {
             child,
             lines,
@@ -449,10 +451,18 @@ impl Service {
             csrf: String::new(),
             stop_file,
         };
-        let (status, session) = service.http(&format!(
-            "POST /api/v1/auth/enroll HTTP/1.1\r\nHost: localhost\r\nX-Enrollment-Token: {ENROLL_TOKEN}\r\nX-Device-Name: test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        ));
-        assert_eq!(status, 200, "{session}");
+        let paired = site.path("paired.json");
+        let session = match fs::read(&paired) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(_) => {
+                let (status, session) = service.http(&format!(
+                    "POST /api/v1/auth/enroll HTTP/1.1\r\nHost: localhost\r\nX-Enrollment-Token: {ENROLL_TOKEN}\r\nX-Device-Name: test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ));
+                assert_eq!(status, 200, "{session}");
+                fs::write(&paired, session.to_string()).unwrap();
+                session
+            }
+        };
         service.cookie = text(&session["cookie_value"]);
         service.csrf = text(&session["csrf_token"]);
         service
@@ -492,11 +502,6 @@ impl Service {
         self.post_with(path, &self.csrf, body)
     }
 
-    fn reauth(&self) {
-        let (status, body) = self.post("/api/v1/auth/reauth", &json!({"password": OWNER_REAUTH}));
-        assert_eq!(status, 200, "{body}");
-    }
-
     fn inbox(&self) -> Vec<Value> {
         let (status, body) = self.get(&format!("/api/v1/projects/{A}/approvals"));
         assert_eq!(status, 200, "{body}");
@@ -512,7 +517,6 @@ impl Service {
 
     /// Submits an ordinary task and waits until the service loop completed it.
     fn complete_task(&mut self, task: &str) {
-        self.reauth();
         let (status, body) = self.post(
             &format!("/api/v1/projects/{A}/tasks"),
             &json!({"task_id": task, "goal": GOAL}),
@@ -650,12 +654,6 @@ fn operator_manages_a_skill_on_the_running_service() {
             before..=after,
         );
     }
-    let (status, body) = service.decide(&review_id, &review_hash, "approve");
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (403, Some("fresh_reauth_required"))
-    );
-    service.reauth();
     let decision_path = format!("/api/v1/projects/{A}/approvals/{review_id}/decision");
     let decision = json!({"decision": "approve", "expected_scope_hash": review_hash});
     assert_eq!(service.post_with(&decision_path, "wrong", &decision).0, 403);
@@ -803,7 +801,6 @@ fn approval_requests_survive_a_service_restart_and_can_be_denied() {
 
     let service = site.serve("http://127.0.0.1:9");
     assert_eq!(service.inbox().len(), 2);
-    service.reauth();
     assert_eq!(service.decide(&review_id, &review_hash, "approve").0, 200);
     assert_eq!(service.decide(&denied_id, &denied_hash, "deny").0, 200);
     site.ok(A, "review", &acting(&["--approval", &review_id]));
@@ -1100,6 +1097,26 @@ fn revocation_leaves_no_residual_availability() {
     assert_eq!(site.ok(A, "deactivate", &acting(&[]))["state"], "revoked");
     assert_eq!(site.install(A)["already_installed"], true);
     assert_eq!(site.state(), before);
+    // The refusal does not depend on the bounded activation listing: rows of
+    // other scopes sorting before the project row do not hide the revocation.
+    let conn = rusqlite::Connection::open(&site.db).unwrap();
+    for n in 0..300 {
+        conn.execute(
+            "INSERT INTO extension_activations
+             SELECT project_id, install_seq, 'agent', ?1, 'deactivated', NULL,
+                    updated_by, created_at, updated_at
+             FROM extension_activations WHERE scope_kind = 'project' AND state = 'revoked' LIMIT 1",
+            [format!("agent-{n:03}")],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    site.refused(
+        A,
+        "request-approval",
+        &target(&["--operation", "review"]),
+        "extension_scope_restricted",
+    );
 }
 
 #[test]
@@ -1349,7 +1366,6 @@ fn an_active_emergency_stop_gates_pre_stop_extension_approvals() {
     site.install(A);
     // Decided before the stop: still usable only while no later stop exists.
     let (early_id, early_hash) = site.request(A, "activate");
-    service.reauth();
     assert_eq!(service.decide(&early_id, &early_hash, "approve").0, 200);
     // Requested before the stop but still pending when the stop activates.
     let (stale_id, stale_hash) = site.request(A, "review");
@@ -1374,7 +1390,6 @@ fn an_active_emergency_stop_gates_pre_stop_extension_approvals() {
         thread::sleep(Duration::from_millis(25));
     }
     let (id, hash) = site.request(A, "review");
-    service.reauth();
     let (status, body) = service.decide(&id, &hash, "approve");
     assert_eq!(status, 200, "{body}");
     site.ok(A, "review", &acting(&["--approval", &id]));
@@ -1451,7 +1466,7 @@ fn extensions_route_shows_real_extension_state_without_exposing_body() {
         &body,
         &["contract_version", "project_id", "extensions", "truncated"],
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_eq!(body["project_id"], A);
     assert_eq!(body["extensions"], json!([]));
     assert_eq!(body["truncated"], false);
@@ -1513,7 +1528,6 @@ fn extensions_route_shows_real_extension_state_without_exposing_body() {
 
     // The live route follows the real service state without a restart.
     let (review_id, review_hash) = site.request(A, "review");
-    service.reauth();
     let (status, decided) = service.decide(&review_id, &review_hash, "approve");
     assert_eq!(status, 200, "{decided}");
     site.ok(A, "review", &acting(&["--approval", &review_id]));

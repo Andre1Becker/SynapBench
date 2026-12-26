@@ -1474,7 +1474,7 @@ mod tests {
         };
         let approval_id = f.approvals.submit(scope.clone(), None, true).unwrap();
         let owner = crate::approvals::OwnerPrincipal::owner();
-        let proof = crate::approvals::ReauthProof::from_authenticated_session(&owner, "s", 10_000);
+        let proof = crate::approvals::OwnerProof::from_authenticated_session(&owner, "s", 10_000);
         f.approvals
             .approve(&approval_id, &scope, "owner", Some(&proof))
             .unwrap();

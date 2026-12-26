@@ -5,8 +5,8 @@
  * enrollment token (sent in the `X-Enrollment-Token` header, never stored),
  * keeps the CSRF token in memory only and renders the live task list plus the
  * stored task event stream over fetch-based SSE with cursor reconnect, replay
- * and an explicit visible resync state. The owner write section records a
- * fresh reauthentication, submits one task id plus its required bounded goal,
+ * and an explicit visible resync state. A paired browser resumes its session by
+ * itself. The owner write section submits one task id plus its required bounded goal,
  * offers the selected task's pause, stop, cancel and resume controls and sends a
  * confirmed note-only steering request, each only after an explicit
  * confirmation (one request per user action, never retried automatically).
@@ -30,7 +30,6 @@ import {
   LIVE_DRAFT_INVALID,
   LIVE_EMERGENCY_MAX_SELECTED,
   LIVE_EMERGENCY_REPORT_LIMIT,
-  LIVE_ERROR_FRESH_REAUTH,
   LIVE_EXTENSIONS_LIMIT,
   LIVE_GOAL_MAX_CHARS,
   LIVE_NOTE_MAX_CHARS,
@@ -56,6 +55,8 @@ import {
   controlLiveTask,
   decideLiveApproval,
   enrollLiveDevice,
+  fetchLivePairedSession,
+  revokeLiveSession,
   fetchLiveEmergencyStopReport,
   fetchLiveTaskList,
   fetchLiveToolResult,
@@ -64,7 +65,6 @@ import {
   isLiveApprovalToken,
   isLiveGoal,
   isLiveProjectToken,
-  isLiveReauthSecret,
   isLiveRouteScopeToken,
   isLiveSteerNote,
   isLiveTaskToken,
@@ -78,7 +78,6 @@ import {
   readLiveCursor,
   readLiveDraft,
   readLiveGoalDraft,
-  reauthLiveOwner,
   releaseLiveEmergencyStop,
   requestLivePinApproval,
   runLiveTaskStream,
@@ -443,8 +442,8 @@ export function LiveWorkspace({
   const sessionFetch = useCallback<typeof fetch>(
     async (input, init) => {
       const epoch = sessionEpochRef.current;
-      // Every write is a POST; a reauthentication changes nothing to check.
-      const write = init?.method === 'POST' && !String(input).endsWith('/api/v1/auth/reauth');
+      // Every write is a POST.
+      const write = init?.method === 'POST';
       if (write) {
         openWritesRef.current += 1;
       }
@@ -523,8 +522,8 @@ export function LiveWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const [reauthSecret, setReauthSecret] = useState('');
-  const [reauthActive, setReauthActive] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [pendingUnpair, setPendingUnpair] = useState(false);
   const [taskIdInput, setTaskIdInput] = useState('');
   const [goalInput, setGoalInput] = useState('');
   const [goalDraftLabel, setGoalDraftLabel] = useState<string | null>(null);
@@ -658,8 +657,7 @@ export function LiveWorkspace({
     unconfirmedWriteRef.current = false;
     writeBusyRef.current = false;
     setWriteBusy(false);
-    setReauthSecret('');
-    setReauthActive(false);
+    setPendingUnpair(false);
     setTaskIdInput('');
     setGoalInput('');
     setGoalDraftLabel(null);
@@ -815,6 +813,15 @@ export function LiveWorkspace({
     setBusy(true);
     setError(null);
     setSessionEnded(null);
+    // Without a token, reuse the pairing this browser already has.
+    if (tokenInput === '') {
+      const paired = await fetchLivePairedSession({ apiBase: base, fetchImpl });
+      if (paired.ok && paired.value.projects.includes(projectInput)) {
+        setBusy(false);
+        await openSession(paired.value, projectInput);
+        return;
+      }
+    }
     const enrolled = await enrollLiveDevice({
       apiBase: base,
       enrollmentToken: tokenInput,
@@ -833,12 +840,20 @@ export function LiveWorkspace({
       return;
     }
     setTokenInput('');
-    setCsrfToken(enrolled.value.csrf_token);
-    setConnectedProject(projectInput);
+    await openSession(enrolled.value, projectInput);
+  };
+
+  const openSession = async (
+    session: { session_id: string; csrf_token: string },
+    project: string,
+  ) => {
+    setSessionId(session.session_id);
+    setCsrfToken(session.csrf_token);
+    setConnectedProject(project);
     setTaskList(null);
     setSelectedTaskId(null);
     resetWriteState();
-    const storedGoal = readLiveGoalDraft(storage, projectInput);
+    const storedGoal = readLiveGoalDraft(storage, project);
     if (storedGoal.ok) {
       setGoalInput(storedGoal.value);
       setGoalDraftLabel(null);
@@ -846,7 +861,54 @@ export function LiveWorkspace({
       setGoalInput('');
       setGoalDraftLabel(storedGoal.label);
     }
-    await loadTasks(projectInput);
+    await loadTasks(project);
+  };
+
+  // A paired browser connects by itself after a reload; anything else keeps the
+  // connect form.
+  const resumedRef = useRef(false);
+  useEffect(() => {
+    if (resumedRef.current || !baseResult.ok) {
+      return;
+    }
+    resumedRef.current = true;
+    const epoch = sessionEpochRef.current;
+    void fetchLivePairedSession({ apiBase: base, fetchImpl }).then((paired) => {
+      if (!paired.ok || sessionEpochRef.current !== epoch) {
+        return;
+      }
+      const project = paired.value.projects.includes(projectInput)
+        ? projectInput
+        : paired.value.projects[0];
+      if (project !== undefined && isLiveProjectToken(project)) {
+        setProjectInput(project);
+        void openSession(paired.value, project);
+      }
+    });
+  });
+
+  const unpair = async () => {
+    if (csrfToken === null || sessionId === null) {
+      return;
+    }
+    const epoch = sessionEpochRef.current;
+    const result = await revokeLiveSession({
+      apiBase: base,
+      sessionId,
+      csrfToken,
+      fetchImpl,
+    });
+    if (sessionEpochRef.current !== epoch) {
+      return;
+    }
+    if (!result.ok) {
+      setPendingUnpair(false);
+      setError(
+        'Unpairing was not confirmed. Reload the page to check whether this device is still paired.',
+      );
+      return;
+    }
+    disconnect();
   };
 
   const disconnect = () => {
@@ -896,43 +958,6 @@ export function LiveWorkspace({
       sessionEndedRef.current?.focus();
     }
   }, [sessionEnded]);
-
-  const reauthenticate = async () => {
-    if (csrfToken === null || writeBusyRef.current) {
-      return;
-    }
-    if (reauthSecret.length === 0) {
-      setWriteError('Enter the owner reauthentication secret.');
-      return;
-    }
-    if (!isLiveReauthSecret(reauthSecret)) {
-      setWriteError('Reauthentication secret must be 1-512 characters without control characters.');
-      return;
-    }
-    const epoch = sessionEpochRef.current;
-    writeBusyRef.current = true;
-    setWriteBusy(true);
-    setWriteError(null);
-    setWriteStatus(null);
-    const result = await reauthLiveOwner({
-      apiBase: base,
-      csrfToken,
-      secret: reauthSecret,
-      fetchImpl: sessionFetch,
-    });
-    if (sessionEpochRef.current !== epoch) {
-      return;
-    }
-    writeBusyRef.current = false;
-    setWriteBusy(false);
-    if (!result.ok) {
-      setWriteError(writeErrorText(result.label));
-      return;
-    }
-    setReauthSecret('');
-    setReauthActive(true);
-    setWriteStatus('Fresh reauthentication recorded.');
-  };
 
   const reviewSubmit = () => {
     if (!isLiveTaskToken(taskIdInput)) {
@@ -994,10 +1019,6 @@ export function LiveWorkspace({
     setWriteBusy(false);
     setPendingSubmit(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setWriteError(writeErrorText(result.label));
       return;
     }
@@ -1363,10 +1384,6 @@ export function LiveWorkspace({
     setControlBusy(false);
     setPendingControl(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setControlError(writeErrorText(result.label));
       return;
     }
@@ -1499,10 +1516,6 @@ export function LiveWorkspace({
     setSteerBusy(false);
     setPendingSteer(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setSteerError(writeErrorText(result.label));
       return;
     }
@@ -1649,10 +1662,6 @@ export function LiveWorkspace({
     setApprovalBusy(false);
     setPendingApproval(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setApprovalError(approvalErrorText(result.label));
       return;
     }
@@ -1700,10 +1709,6 @@ export function LiveWorkspace({
     routeScopeLoadBusyRef.current = false;
     setRouteScopeLoadBusy(false);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setRouteScopeError(writeErrorText(result.label));
       return;
     }
@@ -1994,10 +1999,6 @@ export function LiveWorkspace({
     setRouteScopeBusy(false);
     setPendingRouteScopeSet(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setRouteScopeError(writeErrorText(result.label));
       return;
     }
@@ -2044,10 +2045,6 @@ export function LiveWorkspace({
     setRouteScopeBusy(false);
     setPendingRouteScopeClear(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setRouteScopeError(writeErrorText(result.label));
       return;
     }
@@ -2121,10 +2118,6 @@ export function LiveWorkspace({
     setRouteScopeBusy(false);
     setPendingPinApproval(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setRouteScopeError(writeErrorText(result.label));
       return;
     }
@@ -2249,10 +2242,6 @@ export function LiveWorkspace({
     setEmergencyBusy(false);
     setPendingEmergencyActivate(false);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setEmergencyUnconfirmed(true);
       setEmergencyError(writeErrorText(result.label));
       return;
@@ -2295,10 +2284,6 @@ export function LiveWorkspace({
     setEmergencyBusy(false);
     setPendingEmergencyRelease(null);
     if (!result.ok) {
-      if (result.label === LIVE_ERROR_FRESH_REAUTH) {
-        setReauthActive(false);
-        setReauthSecret('');
-      }
       setEmergencyUnconfirmed(true);
       setEmergencyError(writeErrorText(result.label));
       return;
@@ -2334,7 +2319,7 @@ export function LiveWorkspace({
     if (previous === null) {
       return;
     }
-    // A successful release removes the `Review release` trigger in the same
+    // A successful release removes the `Release emergency stop` trigger in the same
     // update (the state becomes inactive), so the stored trigger can already
     // be detached: fall back to the stable `Load emergency stop` control.
     if (previous.isConnected) {
@@ -2379,9 +2364,9 @@ export function LiveWorkspace({
   const note = (
     <p className="sb-live-note" data-testid="live-note">
       Live view: the task list and stored task events arrive from the product API. An owner can
-      re-authenticate, submit a task id and required goal, stop, cancel or resume the selected task,
-      send a steering note with optional invalidated steps and approvals, load the pending approval
-      inbox with confirmation-gated decisions, load or change stored route-scope settings with
+      submit a task id and required goal, stop, cancel or resume the selected task, send a steering
+      note with optional invalidated steps and approvals, load the pending approval inbox with
+      confirmation-gated decisions, load or change stored route-scope settings with
       confirmation-gated set, clear and pin-approval requests and load, activate or release the
       instance-global emergency stop with confirmation here. The view also loads the project's live
       extension metadata read-only on an explicit request without confirmation; approval creation
@@ -2495,7 +2480,8 @@ export function LiveWorkspace({
             </form>
             <p className="sb-live-hint">
               The enrollment token is sent once in the request header and is never stored; the
-              session cookie stays with the browser and the CSRF token stays in memory.
+              browser stays paired through reloads and service restarts until it is unpaired or
+              unused for 30 days.
             </p>
             {error !== null ? (
               <div className="sb-live-banner" role="alert" data-testid="live-error">
@@ -2582,8 +2568,41 @@ export function LiveWorkspace({
                     >
                       Disconnect
                     </button>
+                    <button
+                      type="button"
+                      className="sb-live-button"
+                      data-testid="live-unpair"
+                      onClick={() => setPendingUnpair(true)}
+                    >
+                      Unpair device
+                    </button>
                   </div>
                 </div>
+                {pendingUnpair ? (
+                  <div className="sb-live-confirm" role="group" aria-label="Confirm unpairing">
+                    <p>Unpair this browser? It needs a new enrollment token to connect again.</p>
+                    <div className="sb-live-actions">
+                      <button
+                        type="button"
+                        className="sb-live-primary"
+                        data-testid="live-unpair-confirm"
+                        onClick={() => {
+                          void unpair();
+                        }}
+                      >
+                        Confirm unpair
+                      </button>
+                      <button
+                        type="button"
+                        className="sb-live-button"
+                        data-testid="live-unpair-close"
+                        onClick={() => setPendingUnpair(false)}
+                      >
+                        Close confirmation
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </section>
 
               <LiveTaskListSection
@@ -2732,53 +2751,11 @@ export function LiveWorkspace({
               <section className="sb-live-card" aria-label="Owner task submission">
                 <h2>Submit a task (owner)</h2>
                 <p className="sb-live-hint" data-testid="live-write-note">
-                  Writing requires an owner session and fresh reauthentication within the server
-                  window. The task id and a bounded goal (1-{LIVE_GOAL_MAX_CHARS} characters,
-                  non-blank on one line, without control characters or line/paragraph separators)
-                  are sent after confirmation; the per-task free-text draft stays on this device.
+                  Writing uses this paired owner device and an explicit confirmation. The task id
+                  and a bounded goal (1-{LIVE_GOAL_MAX_CHARS} characters, non-blank on one line,
+                  without control characters or line/paragraph separators) are sent after
+                  confirmation; the per-task free-text draft stays on this device.
                 </p>
-                <form
-                  className="sb-live-form"
-                  data-testid="live-reauth-form"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void reauthenticate();
-                  }}
-                >
-                  <label className="sb-live-field">
-                    <span>Owner reauthentication secret</span>
-                    <input
-                      type="password"
-                      name="owner-reauth-secret"
-                      data-testid="live-reauth-secret-input"
-                      value={reauthSecret}
-                      autoComplete="off"
-                      spellCheck={false}
-                      onChange={(event) => setReauthSecret(event.target.value)}
-                    />
-                  </label>
-                  <div className="sb-live-actions">
-                    <button
-                      type="submit"
-                      className="sb-live-button"
-                      data-testid="live-reauth-button"
-                      disabled={writeBusy}
-                    >
-                      Re-authenticate owner
-                    </button>
-                    <span
-                      className="sb-live-conn-state"
-                      data-testid="live-reauth-state"
-                      data-reauth={reauthActive ? 'fresh' : 'none'}
-                    >
-                      <span
-                        className={`ph ${reauthActive ? 'ph-check-circle' : 'ph-lock-simple'}`}
-                        aria-hidden="true"
-                      />
-                      {reauthActive ? 'Fresh reauthentication recorded' : 'Not reauthenticated'}
-                    </span>
-                  </div>
-                </form>
                 <form
                   className="sb-live-form"
                   data-testid="live-submit-form"
@@ -2905,9 +2882,8 @@ export function LiveWorkspace({
                   <p className="sb-live-hint" data-testid="live-controls-note">
                     Pause, stop, cancel or resume the selected task{' '}
                     <code>{selectedTask.task_id}</code> through the product API control route. Pause
-                    is offered only while the task status allows it. Each action needs fresh owner
-                    reauthentication and an explicit confirmation; approval creation and
-                    configuration stay outside this view.
+                    is offered only while the task status allows it. Each action needs an explicit
+                    confirmation; approval creation and configuration stay outside this view.
                   </p>
                   <div className="sb-live-actions">
                     {LIVE_CONTROL_ACTIONS.filter(
@@ -3183,8 +3159,8 @@ export function LiveWorkspace({
                 </h2>
                 <p className="sb-live-hint" data-testid="live-approval-note">
                   Pending approvals for the connected project. Reading the inbox never authorizes
-                  anything; approving or denying needs fresh owner reauthentication and an explicit
-                  confirmation with the expected scope hash.
+                  anything; approving or denying needs an explicit confirmation with the expected
+                  scope hash.
                 </p>
                 <div className="sb-live-actions">
                   <button
@@ -3349,8 +3325,8 @@ export function LiveWorkspace({
                 <h2>Route scope</h2>
                 <p className="sb-live-hint" data-testid="live-route-scope-note">
                   Stored model/effort route-scope settings for the connected project. Loading,
-                  setting, clearing and pin-approval requests are explicit; each write needs fresh
-                  owner reauthentication and an explicit confirmation.
+                  setting, clearing and pin-approval requests are explicit; each write needs an
+                  explicit confirmation.
                 </p>
                 <div className="sb-live-actions">
                   <button
@@ -3993,7 +3969,7 @@ export function LiveWorkspace({
                 <p className="sb-live-hint" data-testid="live-emergency-note">
                   Instance-global emergency stop and its project-filtered report. Reading the state
                   and report needs only the connected owner session; activating or releasing needs
-                  fresh owner reauthentication and an explicit confirmation.
+                  an explicit confirmation.
                 </p>
                 <div className="sb-live-actions">
                   <button
@@ -4136,7 +4112,7 @@ export function LiveWorkspace({
                         disabled={emergencyBusy}
                         onClick={reviewEmergencyRelease}
                       >
-                        Review release
+                        Release emergency stop
                       </button>
                     ) : null}
                   </div>
@@ -4236,7 +4212,7 @@ export function LiveWorkspace({
                           void confirmEmergencyRelease();
                         }}
                       >
-                        Confirm release emergency stop
+                        Confirm release
                       </button>
                       <button
                         type="button"

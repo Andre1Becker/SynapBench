@@ -30,20 +30,20 @@ use crate::product_api::{
     PRODUCT_EMERGENCY_REPORT_KEYS, PRODUCT_EMERGENCY_REPORT_LIMIT,
     PRODUCT_EMERGENCY_REPORT_RESPONSE_KEYS, PRODUCT_EMERGENCY_STOP_KEYS,
     PRODUCT_EMERGENCY_TRIGGER_KEYS, PRODUCT_ERROR_CURSOR_BINDING_MISMATCH,
-    PRODUCT_ERROR_FRESH_REAUTH_REQUIRED, PRODUCT_ERROR_INVALID_BODY, PRODUCT_ERROR_INVALID_CURSOR,
-    PRODUCT_ERROR_INVALID_QUERY, PRODUCT_ERROR_NOT_FOUND, PRODUCT_ERROR_OWNER_REQUIRED,
-    PRODUCT_ERROR_RESULT_UNSUPPORTED, PRODUCT_ERROR_RESYNC_REQUIRED,
-    PRODUCT_ERROR_SOURCE_UNAVAILABLE, PRODUCT_EVENT_KEYS, PRODUCT_EXTENSION_ACTIVATION_STATES,
-    PRODUCT_EXTENSION_CREDENTIAL_LIMIT, PRODUCT_EXTENSION_CREDENTIAL_MAX_CHARS,
-    PRODUCT_EXTENSION_DIGEST_CHARS, PRODUCT_EXTENSION_ID_MAX_CHARS,
-    PRODUCT_EXTENSION_INSTALL_SCOPES, PRODUCT_EXTENSION_INSTALL_STATES, PRODUCT_EXTENSION_KEYS,
-    PRODUCT_EXTENSION_NAME_MAX_CHARS, PRODUCT_EXTENSION_PERMISSION_KEYS,
-    PRODUCT_EXTENSION_PERMISSION_KINDS, PRODUCT_EXTENSION_PERMISSION_LIMIT,
-    PRODUCT_EXTENSION_REVIEW_STATES, PRODUCT_EXTENSION_TARGET_MAX_CHARS, PRODUCT_EXTENSION_TYPES,
-    PRODUCT_EXTENSIONS_LIMIT, PRODUCT_EXTENSIONS_RESPONSE_KEYS, PRODUCT_FRAME_KEYS,
-    PRODUCT_MAX_EMERGENCY_SELECTION, PRODUCT_MAX_EXPECTED_VERSION, PRODUCT_MAX_GOAL_CHARS,
-    PRODUCT_MAX_NOTE_CHARS, PRODUCT_MAX_STEER_ITEMS, PRODUCT_MAX_STEP,
-    PRODUCT_PIN_APPROVAL_ID_CHARS, PRODUCT_QUOTA_USAGE_LIMIT, PRODUCT_QUOTA_USAGE_RESPONSE_KEYS,
+    PRODUCT_ERROR_INVALID_BODY, PRODUCT_ERROR_INVALID_CURSOR, PRODUCT_ERROR_INVALID_QUERY,
+    PRODUCT_ERROR_NOT_FOUND, PRODUCT_ERROR_OWNER_REQUIRED, PRODUCT_ERROR_RESULT_UNSUPPORTED,
+    PRODUCT_ERROR_RESYNC_REQUIRED, PRODUCT_ERROR_SOURCE_UNAVAILABLE, PRODUCT_EVENT_KEYS,
+    PRODUCT_EXTENSION_ACTIVATION_STATES, PRODUCT_EXTENSION_CREDENTIAL_LIMIT,
+    PRODUCT_EXTENSION_CREDENTIAL_MAX_CHARS, PRODUCT_EXTENSION_DIGEST_CHARS,
+    PRODUCT_EXTENSION_ID_MAX_CHARS, PRODUCT_EXTENSION_INSTALL_SCOPES,
+    PRODUCT_EXTENSION_INSTALL_STATES, PRODUCT_EXTENSION_KEYS, PRODUCT_EXTENSION_NAME_MAX_CHARS,
+    PRODUCT_EXTENSION_PERMISSION_KEYS, PRODUCT_EXTENSION_PERMISSION_KINDS,
+    PRODUCT_EXTENSION_PERMISSION_LIMIT, PRODUCT_EXTENSION_REVIEW_STATES,
+    PRODUCT_EXTENSION_TARGET_MAX_CHARS, PRODUCT_EXTENSION_TYPES, PRODUCT_EXTENSIONS_LIMIT,
+    PRODUCT_EXTENSIONS_RESPONSE_KEYS, PRODUCT_FRAME_KEYS, PRODUCT_MAX_EMERGENCY_SELECTION,
+    PRODUCT_MAX_EXPECTED_VERSION, PRODUCT_MAX_GOAL_CHARS, PRODUCT_MAX_NOTE_CHARS,
+    PRODUCT_MAX_STEER_ITEMS, PRODUCT_MAX_STEP, PRODUCT_PIN_APPROVAL_ID_CHARS,
+    PRODUCT_QUOTA_USAGE_LIMIT, PRODUCT_QUOTA_USAGE_RESPONSE_KEYS,
     PRODUCT_QUOTA_USAGE_SNAPSHOT_KEYS, PRODUCT_ROUTE_SCOPE_CLEAR_BODY_KEYS,
     PRODUCT_ROUTE_SCOPE_LIST_LIMIT, PRODUCT_ROUTE_SCOPE_LIST_RESPONSE_KEYS,
     PRODUCT_ROUTE_SCOPE_PIN_APPROVAL_CLEAR_BODY_KEYS,
@@ -63,6 +63,7 @@ use crate::product_api::{
     pin_change_approval_scope,
 };
 
+use crate::session_store::{SESSION_IDLE_TTL_SECONDS, SessionRecord, SessionStore, token_hash};
 use crate::web_ui::{WEB_UI_CSP, WebUiAsset, WebUiBundle};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -89,7 +90,11 @@ fn too_many_failures() -> HttpResponse {
 
 pub const API_VERSION: &str = "v1";
 pub const SESSION_COOKIE: &str = "impkeeper_session";
-pub const REAUTH_WINDOW_SECONDS: i64 = 120;
+/// Browser lifetime of the pairing cookie (the 400-day browser maximum). The
+/// server-side idle expiry decides how long a session really lives.
+const SESSION_COOKIE_MAX_AGE_SECONDS: i64 = 400 * 24 * 60 * 60;
+/// Fixed path that returns a paired browser its CSRF token after a reload.
+const SESSION_PATH: &str = "/api/v1/auth/session";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RemoteError {
@@ -109,6 +114,8 @@ pub enum RemoteError {
     TlsConfig,
     #[error("enrollment token store failed")]
     EnrollmentStore,
+    #[error("session store failed")]
+    SessionStore,
     #[error("bind failed: {0}")]
     Bind(String),
 }
@@ -308,30 +315,81 @@ pub enum Role {
     Member,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub id: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub role: Role,
-    pub created_at: i64,
-    pub expires_at: i64,
-    pub csrf_token: String,
-    pub session_token: String,
-    pub revoked: bool,
-    pub reauthenticated_at: Option<i64>,
-    pub allowed_projects: Vec<String>,
+/// One paired device as seen by the request handlers. The raw session token is
+/// never kept; the CSRF token is derived from it per request.
+#[derive(Debug, Clone)]
+struct Session {
+    id: String,
+    device_id: String,
+    role: Role,
+    expires_at: i64,
+    revoked: bool,
+    allowed_projects: Vec<String>,
 }
 
 impl Session {
+    fn from_record(record: SessionRecord) -> Self {
+        Self {
+            id: record.session_id,
+            device_id: record.device_id,
+            role: if record.role == "owner" {
+                Role::Owner
+            } else {
+                Role::Member
+            },
+            expires_at: record.expires_at,
+            revoked: record.revoked,
+            allowed_projects: record.allowed_projects,
+        }
+    }
+
     fn is_active(&self, now: i64) -> bool {
         !self.revoked && now < self.expires_at
     }
+}
 
-    fn fresh_reauth(&self, now: i64) -> bool {
-        self.reauthenticated_at
-            .is_some_and(|at| (0..=REAUTH_WINDOW_SECONDS).contains(&(now - at)))
-    }
+/// CSRF token of a session: derived from the `HttpOnly` cookie value, so it is
+/// recoverable after a reload or restart without being stored.
+fn csrf_for(session_token: &str) -> String {
+    format!(
+        "csrf-{}",
+        token_hash(&format!("impkeeper-csrf-v1:{session_token}"))
+    )
+}
+
+fn cookie_token(request: &HttpRequest) -> String {
+    request
+        .header("cookie")
+        .and_then(|cookie| {
+            cookie.split(';').find_map(|part| {
+                part.trim()
+                    .strip_prefix(&format!("{SESSION_COOKIE}="))
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn session_cookie(shared: &Shared, token: &str) -> (String, String) {
+    let secure = matches!(
+        shared.plan,
+        StartupPlan::Tcp { tls: true, .. }
+            | StartupPlan::Tcp {
+                reverse_proxy: true,
+                ..
+            }
+    );
+    (
+        "Set-Cookie".into(),
+        format!(
+            "{SESSION_COOKIE}={token}; HttpOnly; {}SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECONDS}",
+            if secure { "Secure; " } else { "" }
+        ),
+    )
+}
+
+fn source_unavailable() -> HttpResponse {
+    HttpResponse::json(503, json!({"error": "source_unavailable"}))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,17 +414,16 @@ struct Shared {
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
     redactor: Redactor,
-    owner_reauth_secret: String,
     enrollment_tokens: Mutex<Vec<String>>,
     enrollment_store: Option<Arc<EnrollmentTokenStore>>,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Arc<SessionStore>,
     events: Mutex<Vec<StreamEvent>>,
     next_event_seq: Mutex<u64>,
     stream_cv: Condvar,
     interactive_grants: Mutex<HashMap<String, InteractiveGrant>>,
     control_state: Mutex<HashMap<(String, String), u32>>,
     auth_failures: Mutex<HashMap<String, Vec<i64>>>,
-    /// Held by enrollment and re-authentication across lockout check, secret
+    /// Held by enrollment across lockout check, token
     /// comparison and failure record, so parallel guesses cannot outrun the
     /// lockout. Never taken while another lock is held.
     secret_attempts: Mutex<()>,
@@ -411,12 +468,30 @@ impl Shared {
         });
     }
 
-    fn session_by_token(&self, token: &str) -> Option<Session> {
-        let sessions = self.sessions.lock().expect("sessions lock");
-        sessions
-            .values()
-            .find(|s| s.session_token == token)
-            .cloned()
+    /// The session of a cookie value; `Err` when the store cannot be read.
+    /// A stored session never reaches a project the running service no longer
+    /// serves: its scope is narrowed to the configured one.
+    fn session_by_token(&self, token: &str) -> Result<Option<Session>, ()> {
+        let record = self
+            .sessions
+            .by_token_hash(&token_hash(token))
+            .map_err(|_| ())?;
+        Ok(record.map(|record| {
+            let mut session = Session::from_record(record);
+            session
+                .allowed_projects
+                .retain(|project| self.config.allowed_projects.contains(project));
+            session
+        }))
+    }
+
+    /// Re-read on every check, so a revocation (also one by the operator CLI
+    /// in another process) closes open streams. Fails closed.
+    fn session_active(&self, id: &str, now: i64) -> bool {
+        matches!(
+            self.sessions.by_id(id),
+            Ok(Some(record)) if !record.revoked && now < record.expires_at
+        )
     }
 
     /// Records one failure; true when the peer is now locked out. Only the
@@ -515,7 +590,6 @@ pub fn start_server(
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
     redactor: Redactor,
-    owner_reauth_secret: String,
     enrollment_token: String,
 ) -> Result<RunningServer, RemoteError> {
     start_server_with_product(
@@ -523,8 +597,8 @@ pub fn start_server(
         clock,
         audit,
         redactor,
-        owner_reauth_secret,
         enrollment_token,
+        None,
         None,
         None,
         None,
@@ -540,22 +614,22 @@ pub fn start_server_with_product_data(
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
     redactor: Redactor,
-    owner_reauth_secret: String,
     enrollment_token: String,
     product: Arc<dyn ProductDataSource>,
     enrollment_store: Option<Arc<EnrollmentTokenStore>>,
+    session_store: Option<Arc<SessionStore>>,
 ) -> Result<RunningServer, RemoteError> {
     start_server_with_product(
         config,
         clock,
         audit,
         redactor,
-        owner_reauth_secret,
         enrollment_token,
         Some(product),
         None,
         None,
         enrollment_store,
+        session_store,
     )
 }
 
@@ -568,24 +642,24 @@ pub fn start_server_with_product_api(
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
     redactor: Redactor,
-    owner_reauth_secret: String,
     enrollment_token: String,
     product: Arc<dyn ProductDataSource>,
     product_control: Option<Arc<dyn ProductControlSource>>,
     product_approvals: Option<Arc<dyn ProductApprovalSource>>,
     enrollment_store: Option<Arc<EnrollmentTokenStore>>,
+    session_store: Option<Arc<SessionStore>>,
 ) -> Result<RunningServer, RemoteError> {
     start_server_with_product(
         config,
         clock,
         audit,
         redactor,
-        owner_reauth_secret,
         enrollment_token,
         Some(product),
         product_control,
         product_approvals,
         enrollment_store,
+        session_store,
     )
 }
 
@@ -595,32 +669,50 @@ fn start_server_with_product(
     clock: Arc<dyn Clock>,
     audit: Arc<AuditLog>,
     redactor: Redactor,
-    owner_reauth_secret: String,
     enrollment_token: String,
     product: Option<Arc<dyn ProductDataSource>>,
     product_control: Option<Arc<dyn ProductControlSource>>,
     product_approvals: Option<Arc<dyn ProductApprovalSource>>,
     enrollment_store: Option<Arc<EnrollmentTokenStore>>,
+    session_store: Option<Arc<SessionStore>>,
 ) -> Result<RunningServer, RemoteError> {
     let now = clock.now_unix_seconds();
     let plan = validate_config(&config, now)?;
-    if let Some(store) = &enrollment_store {
+    let sessions = match session_store {
+        Some(store) => store,
+        None => Arc::new(SessionStore::in_memory().map_err(|_| RemoteError::SessionStore)?),
+    };
+    // A one-time token that already paired a device stays consumed across
+    // restarts and across adding or removing the enrollment token store.
+    let bootstrap_used = sessions
+        .enrollment_token_used(&enrollment_token)
+        .map_err(|_| RemoteError::SessionStore)?;
+    if let Some(store) = &enrollment_store
+        && !bootstrap_used
+    {
         // Import the bootstrap token only when its hash is unknown; a consumed
         // or revoked hash stays recorded across restarts.
         store
             .import_pending_if_unknown(&enrollment_token, now)
             .map_err(|_| RemoteError::EnrollmentStore)?;
     }
+    let tokens = if bootstrap_used {
+        Vec::new()
+    } else {
+        vec![enrollment_token]
+    };
+    let next_id = sessions
+        .next_sequence()
+        .map_err(|_| RemoteError::SessionStore)?;
     let shared = Arc::new(Shared {
         config,
         plan: plan.clone(),
         clock,
         audit,
         redactor,
-        owner_reauth_secret,
-        enrollment_tokens: Mutex::new(vec![enrollment_token]),
+        enrollment_tokens: Mutex::new(tokens),
         enrollment_store,
-        sessions: Mutex::new(HashMap::new()),
+        sessions,
         events: Mutex::new(Vec::new()),
         next_event_seq: Mutex::new(1),
         stream_cv: Condvar::new(),
@@ -629,7 +721,7 @@ fn start_server_with_product(
         auth_failures: Mutex::new(HashMap::new()),
         secret_attempts: Mutex::new(()),
         shutdown: AtomicBool::new(false),
-        next_id: Mutex::new(1),
+        next_id: Mutex::new(next_id),
         product,
         product_control,
         product_approvals,
@@ -890,6 +982,7 @@ fn read_request(stream: &mut Connection) -> Option<HttpRequest> {
 fn write_response(stream: &mut Connection, response: &HttpResponse) -> std::io::Result<()> {
     let reason = match response.status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1022,20 +1115,15 @@ fn authenticate(
             json!({"error": "tokens in URL are not accepted"}),
         ));
     }
-    let token = request
-        .header("cookie")
-        .and_then(|cookie| {
-            cookie.split(';').find_map(|part| {
-                let part = part.trim();
-                part.strip_prefix(&format!("{SESSION_COOKIE}="))
-                    .map(str::to_string)
-            })
-        })
-        .unwrap_or_default();
-    let Some(session) = (!token.is_empty())
-        .then(|| shared.session_by_token(&token))
-        .flatten()
-    else {
+    let token = cookie_token(request);
+    let found = if token.is_empty() {
+        None
+    } else {
+        shared
+            .session_by_token(&token)
+            .map_err(|()| source_unavailable())?
+    };
+    let Some(session) = found else {
         let locked_out = shared.record_auth_failure(peer_str, now);
         shared.audit(
             None,
@@ -1096,7 +1184,7 @@ fn authenticate(
                 .header("sec-fetch-site")
                 .is_some_and(|site| site.eq_ignore_ascii_case("same-origin"));
         let csrf = request.header("x-csrf-token").unwrap_or_default();
-        if !(origin_ok || same_origin_browser) || csrf != session.csrf_token {
+        if !(origin_ok || same_origin_browser) || csrf != csrf_for(&token) {
             shared.audit(
                 None,
                 &session.device_id,
@@ -1111,6 +1199,24 @@ fn authenticate(
             ));
         }
     }
+    // The idle expiry slides with use, only for requests that passed the checks
+    // above; written at most once a minute. A revocation that raced this
+    // request refuses it.
+    let expires_at = now + SESSION_IDLE_TTL_SECONDS;
+    let own = request.path != SESSION_PATH || from_own_page(shared, request);
+    if own && expires_at - session.expires_at >= 60 {
+        match shared.sessions.touch(&session.id, expires_at) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(HttpResponse::json(
+                    401,
+                    json!({"error": "session expired or revoked"}),
+                ));
+            }
+            Err(_) => return Err(source_unavailable()),
+        }
+    }
+
     Ok(AuthOutcome { session })
 }
 
@@ -1129,7 +1235,59 @@ fn is_product_read_path(path: &str) -> bool {
             | ["api", "v1", "projects", _, "quota-usage"]
             | ["api", "v1", "projects", _, "extensions"]
             | ["api", "v1", "emergency-stop"]
+            | ["api", "v1", "auth", "session"]
     )
+}
+
+/// A browser marks a request of the service's own page `Sec-Fetch-Site:
+/// same-origin` (page scripts cannot set it); without the header an allowlisted
+/// `Origin` is required.
+fn from_own_page(shared: &Shared, request: &HttpRequest) -> bool {
+    match request.header("sec-fetch-site") {
+        Some(site) => site.eq_ignore_ascii_case("same-origin"),
+        None => request.header("origin").is_some_and(|origin| {
+            shared
+                .config
+                .allowed_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(origin))
+        }),
+    }
+}
+
+/// Returns the paired browser its CSRF token, readable only by the service's
+/// own page. No CORS header is ever sent, and no cookie, so a late answer
+/// cannot replace a newer pairing.
+fn handle_session_recovery(
+    shared: &Shared,
+    request: &HttpRequest,
+    auth: &AuthOutcome,
+) -> HttpResponse {
+    let allowed = from_own_page(shared, request);
+    if !allowed {
+        shared.audit(
+            None,
+            &auth.session.device_id,
+            AuditAction::BlockedAction,
+            SESSION_PATH,
+            "denied",
+            json!({"reason": "cross_site_refused"}),
+        );
+        return HttpResponse::json(403, json!({"error": "csrf or origin check failed"}));
+    }
+    let token = cookie_token(request);
+    let mut response = HttpResponse::json(
+        200,
+        json!({
+            "session_id": auth.session.id,
+            "csrf_token": csrf_for(&token),
+            "projects": auth.session.allowed_projects,
+        }),
+    );
+    response
+        .extra_headers
+        .push(("Cache-Control".into(), "no-store".into()));
+    response
 }
 
 fn handle_connection(shared: Arc<Shared>, mut stream: Connection, peer: Option<IpAddr>) {
@@ -1175,6 +1333,19 @@ fn handle_connection(shared: Arc<Shared>, mut stream: Connection, peer: Option<I
         return;
     }
 
+    // A page that was never paired asks here on every load. It gets no data
+    // and, guessing nothing, does not count towards the peer lockout.
+    if request.method == "GET" && request.path == SESSION_PATH && cookie_token(&request).is_empty()
+    {
+        let response = HttpResponse {
+            status: 204,
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let _ = write_response(&mut stream, &response);
+        return;
+    }
+
     let is_stream = request.method == "GET" && request.path.ends_with("/events");
     let state_changing = request.method != "GET" && request.method != "HEAD";
     let require_csrf = state_changing || is_stream;
@@ -1188,7 +1359,9 @@ fn handle_connection(shared: Arc<Shared>, mut stream: Connection, peer: Option<I
     };
 
     if shared.config.product_read_only {
-        let allowed = request.method == "GET" && is_product_read_path(&request.path);
+        // Unpairing only removes access, so a read-only service serves it too.
+        let allowed = (request.method == "GET" && is_product_read_path(&request.path))
+            || (request.method == "POST" && request.path == "/api/v1/auth/revoke-session");
         if !allowed {
             shared.audit(
                 None,
@@ -1209,7 +1382,7 @@ fn handle_connection(shared: Arc<Shared>, mut stream: Connection, peer: Option<I
         return;
     }
 
-    let response = route(&shared, &request, &auth, &peer_str);
+    let response = route(&shared, &request, &auth);
     let _ = write_response(&mut stream, &response);
 }
 
@@ -1234,7 +1407,18 @@ fn handle_enroll(shared: &Shared, request: &HttpRequest, peer: &str) -> EnrollRe
         };
     }
     let provided = request.header("x-enrollment-token").unwrap_or_default();
+    // A token that paired a device before stays dead, whichever store
+    // configuration it was used with.
+    let paired_before = match shared.sessions.enrollment_token_used(provided) {
+        Ok(used) => used,
+        Err(_) => {
+            return EnrollResult {
+                response: source_unavailable(),
+            };
+        }
+    };
     let consumed = match &shared.enrollment_store {
+        _ if paired_before => false,
         Some(store) if provided.is_empty() => false,
         Some(store) => match store.consume(provided, now) {
             Ok(consumed) => consumed,
@@ -1294,36 +1478,34 @@ fn handle_enroll(shared: &Shared, request: &HttpRequest, peer: &str) -> EnrollRe
     let n = *id_guard;
     drop(id_guard);
     let session_id = format!("session-{n}");
-    // Both values are bearer secrets: 32 OS-random bytes each, never derived
-    // from the clock or the session counter.
-    let (Some(session_token), Some(csrf_token)) = (random_secret("tok"), random_secret("csrf"))
-    else {
+    // The session token is a bearer secret of 32 OS-random bytes, never
+    // derived from the clock or the session counter.
+    let Some(session_token) = random_secret("tok") else {
         return EnrollResult {
             response: HttpResponse::json(503, json!({"error": "randomness unavailable"})),
         };
     };
-    let session = Session {
-        id: session_id.clone(),
+    let csrf_token = csrf_for(&session_token);
+    let record = SessionRecord {
+        token_hash: token_hash(&session_token),
+        session_id: session_id.clone(),
         device_id: format!("device-{n}"),
         device_name: request
             .headers
             .get("x-device-name")
             .cloned()
             .unwrap_or_else(|| "enrolled-device".into()),
-        role: Role::Owner,
+        role: "owner".into(),
         created_at: now,
-        expires_at: now + 3600,
-        csrf_token: csrf_token.clone(),
-        session_token: session_token.clone(),
+        expires_at: now + SESSION_IDLE_TTL_SECONDS,
         revoked: false,
-        reauthenticated_at: None,
         allowed_projects: shared.config.allowed_projects.clone(),
     };
-    shared
-        .sessions
-        .lock()
-        .expect("sessions lock")
-        .insert(session.id.clone(), session);
+    if shared.sessions.insert_paired(&record, provided).is_err() {
+        return EnrollResult {
+            response: source_unavailable(),
+        };
+    }
     let audit_project = shared.config.allowed_projects.first().map(String::as_str);
     shared.audit(
         audit_project,
@@ -1337,93 +1519,21 @@ fn handle_enroll(shared: &Shared, request: &HttpRequest, peer: &str) -> EnrollRe
         200,
         json!({"session_id": session_id, "cookie_value": session_token, "csrf_token": csrf_token}),
     );
-    let secure = matches!(
-        shared.plan,
-        StartupPlan::Tcp { tls: true, .. }
-            | StartupPlan::Tcp {
-                reverse_proxy: true,
-                ..
-            }
-    );
-    response.extra_headers.push((
-        "Set-Cookie".into(),
-        format!(
-            "{SESSION_COOKIE}={session_token}; HttpOnly; {}SameSite=Strict; Path=/",
-            if secure { "Secure; " } else { "" }
-        ),
-    ));
+    response
+        .extra_headers
+        .push(session_cookie(shared, &session_token));
     EnrollResult { response }
 }
 
-fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str) -> HttpResponse {
+fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome) -> HttpResponse {
     let path = request.path.as_str();
-    if request.method == "POST" && path == "/api/v1/auth/reauth" {
-        let now = shared.clock.now_unix_seconds();
-        // The peer lockout is checked before the secret comparison, so a
-        // locked-out peer gets no oracle and even a correct secret is refused
-        // (ADR 0161).
-        let _attempt = shared.secret_attempts.lock().expect("secret attempt lock");
-        if shared.auth_locked_out(peer, now) {
-            return shared.lockout_response(&auth.session.device_id, path);
-        }
-        let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
-            return HttpResponse::json(400, json!({"error": "malformed json"}));
-        };
-        let password = body
-            .get("password")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if password != shared.owner_reauth_secret {
-            // Wrong secrets count in the same per-peer lockout as session
-            // failures (ADR 0161); the fixed reason stays metadata-only.
-            let locked_out = shared.record_auth_failure(peer, now);
-            shared.audit(
-                None,
-                &auth.session.device_id,
-                AuditAction::AuthFailure,
-                path,
-                "denied",
-                json!({"reason": "reauth_failed"}),
-            );
-            if locked_out {
-                return too_many_failures();
-            }
-            return HttpResponse::json(401, json!({"error": "reauthentication failed"}));
-        }
-        if let Some(session) = shared
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .get_mut(&auth.session.id)
-        {
-            session.reauthenticated_at = Some(now);
-        }
-        shared.audit(
-            None,
-            &auth.session.device_id,
-            AuditAction::AuthSuccess,
-            path,
-            "allowed",
-            json!({"purpose": "reauth"}),
-        );
-        return HttpResponse::json(200, json!({"reauthenticated": true}));
+    if request.method == "GET" && path == SESSION_PATH {
+        return handle_session_recovery(shared, request, auth);
     }
 
     if request.method == "POST" && path == "/api/v1/auth/revoke-session" {
         if auth.session.role != Role::Owner {
             return HttpResponse::json(403, json!({"error": "owner required"}));
-        }
-        let now = shared.clock.now_unix_seconds();
-        if !auth.session.fresh_reauth(now) {
-            shared.audit(
-                None,
-                &auth.session.device_id,
-                AuditAction::BlockedAction,
-                path,
-                "denied",
-                json!({"reason": "fresh_reauth_required"}),
-            );
-            return HttpResponse::json(403, json!({"error": "fresh reauthentication required"}));
         }
         let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
             return HttpResponse::json(400, json!({"error": "malformed json"}));
@@ -1431,12 +1541,11 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
         let Some(target) = body.get("session_id").and_then(Value::as_str) else {
             return HttpResponse::json(400, json!({"error": "session_id required"}));
         };
-        let mut sessions = shared.sessions.lock().expect("sessions lock");
-        let Some(session) = sessions.get_mut(target) else {
-            return HttpResponse::json(404, json!({"error": "session not found"}));
-        };
-        session.revoked = true;
-        drop(sessions);
+        match shared.sessions.revoke(target) {
+            Ok(true) => {}
+            Ok(false) => return HttpResponse::json(404, json!({"error": "session not found"})),
+            Err(_) => return source_unavailable(),
+        }
         shared.stream_cv.notify_all();
         shared.audit(
             None,
@@ -1476,18 +1585,6 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
         if auth.session.role != Role::Owner {
             return HttpResponse::json(403, json!({"error": "owner required"}));
         }
-        let now = shared.clock.now_unix_seconds();
-        if !auth.session.fresh_reauth(now) {
-            shared.audit(
-                None,
-                &auth.session.device_id,
-                AuditAction::BlockedAction,
-                path,
-                "denied",
-                json!({"reason": "fresh_reauth_required"}),
-            );
-            return HttpResponse::json(403, json!({"error": "fresh reauthentication required"}));
-        }
         let empty_object = request.query.is_empty()
             && serde_json::from_slice::<Value>(&request.body)
                 .ok()
@@ -1504,6 +1601,7 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
             );
             return HttpResponse::json(400, json!({"error": "invalid_body"}));
         }
+        let now = shared.clock.now_unix_seconds();
         let Ok(token) = generate_enrollment_token() else {
             return HttpResponse::json(503, json!({"error": "source_unavailable"}));
         };
@@ -1535,17 +1633,6 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
             return HttpResponse::json(403, json!({"error": "owner required"}));
         }
         let now = shared.clock.now_unix_seconds();
-        if !auth.session.fresh_reauth(now) {
-            shared.audit(
-                None,
-                &auth.session.device_id,
-                AuditAction::BlockedAction,
-                path,
-                "denied",
-                json!({"reason": "fresh_reauth_required"}),
-            );
-            return HttpResponse::json(403, json!({"error": "fresh reauthentication required"}));
-        }
         let Ok(token) = generate_enrollment_token() else {
             return HttpResponse::json(503, json!({"error": "source_unavailable"}));
         };
@@ -1576,18 +1663,6 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
         if auth.session.role != Role::Owner {
             return HttpResponse::json(403, json!({"error": "owner required"}));
         }
-        let now = shared.clock.now_unix_seconds();
-        if !auth.session.fresh_reauth(now) {
-            shared.audit(
-                None,
-                &auth.session.device_id,
-                AuditAction::BlockedAction,
-                path,
-                "denied",
-                json!({"reason": "fresh_reauth_required"}),
-            );
-            return HttpResponse::json(403, json!({"error": "fresh reauthentication required"}));
-        }
         let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
             return HttpResponse::json(400, json!({"error": "malformed json"}));
         };
@@ -1612,12 +1687,7 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome, peer: &str)
         if !matches!(scope, "terminal" | "browser") {
             return HttpResponse::json(400, json!({"error": "invalid interactive scope"}));
         }
-        if !shared
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .contains_key(session_id)
-        {
+        if !matches!(shared.sessions.by_id(session_id), Ok(Some(_))) {
             return HttpResponse::json(404, json!({"error": "session not found"}));
         }
         shared
@@ -2255,12 +2325,7 @@ fn handle_product_stream(
             }
         }
         let now = shared.clock.now_unix_seconds();
-        let still_active = shared
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .get(&auth.session.id)
-            .is_some_and(|session| session.is_active(now));
+        let still_active = shared.session_active(&auth.session.id, now);
         if !still_active || shared.shutdown.load(Ordering::SeqCst) {
             let reason = if still_active {
                 "shutdown"
@@ -2553,21 +2618,6 @@ fn product_write_authority(
         return Some(HttpResponse::json(
             403,
             json!({"error": PRODUCT_ERROR_OWNER_REQUIRED}),
-        ));
-    }
-    let now = shared.clock.now_unix_seconds();
-    if !auth.session.fresh_reauth(now) {
-        shared.audit(
-            project_id,
-            &auth.session.device_id,
-            AuditAction::BlockedAction,
-            path,
-            "denied",
-            json!({"reason": PRODUCT_ERROR_FRESH_REAUTH_REQUIRED}),
-        );
-        return Some(HttpResponse::json(
-            403,
-            json!({"error": PRODUCT_ERROR_FRESH_REAUTH_REQUIRED}),
         ));
     }
     None
@@ -3122,7 +3172,7 @@ fn product_route_scope_setting_shape_ok(setting: &Value, project_id: &str) -> bo
 }
 
 /// Contract-version-8 project route-scope read: owner session (no fresh
-/// reauthentication), empty query, bounded listing of the project's stored
+/// empty query, bounded listing of the project's stored
 /// settings for the session's allowed project. Allowed reads are not audited.
 fn handle_product_route_scope_list(
     shared: &Shared,
@@ -3301,7 +3351,7 @@ fn product_quota_snapshot_shape_ok(snapshot: &Value) -> bool {
 }
 
 /// Contract-version-10 project quota-usage read: owner session (no fresh
-/// reauthentication), empty query, bounded latest recorded quota snapshots for
+/// empty query, bounded latest recorded quota snapshots for
 /// the session's allowed project. Allowed reads are not audited.
 fn handle_product_quota_usage(
     shared: &Shared,
@@ -3576,7 +3626,7 @@ fn product_extension_shape_ok(row: &Value) -> bool {
 }
 
 /// Contract-version-13 project extensions read: authenticated project session
-/// (allowed_projects scope checked by the dispatcher; no fresh reauthentication
+/// (allowed_projects scope checked by the dispatcher
 /// and no owner-role gate), empty query, bounded metadata-only extension
 /// overview for the session's allowed project. Allowed reads are not audited.
 fn handle_product_extensions(
@@ -3700,7 +3750,7 @@ fn product_route_scope_write_body_ok(
 }
 
 /// Contract-version-9 project route-scope pin-approval request: owner write
-/// with fresh reauthentication, Origin/CSRF, empty query and an exact-key body
+/// with Origin/CSRF, empty query and an exact-key body
 /// bound to one exact project-scoped target and requested pin pair. Submits
 /// one pending one-time canonical approval to the shared WP02 store; the
 /// canonical values are checked against the redactor before submission.
@@ -3930,7 +3980,7 @@ fn route_scope_invalid_body(
 }
 
 /// Contract-version-8 project route-scope set/clear write: owner session,
-/// fresh reauthentication, Origin/CSRF, empty query and an exact-key body
+/// Origin/CSRF, empty query and an exact-key body
 /// validated with the storage route-scope bounds before any write. A request
 /// whose `(pinned_provider, pinned_model)` pair differs from the stored pair
 /// requires a contract-version-9 `approval_id`; without one it is refused with
@@ -4182,7 +4232,7 @@ fn handle_product_route_scope_write(
 
 /// Contract-version-7 instance-level emergency-stop read/report. Available on
 /// both read-only and write-capable durable product servers; requires an
-/// active owner session (no fresh reauthentication for a read), an empty query
+/// active owner session, an empty query
 /// and answers the seven-key state plus the bounded report filtered to the
 /// session's allowed projects. Allowed reads are not audited.
 fn handle_product_emergency_stop_report(
@@ -4625,18 +4675,6 @@ fn handle_product_approval_decision(
             PRODUCT_ERROR_SOURCE_UNAVAILABLE,
         );
     };
-    // A missing fresh-reauthentication timestamp is refused instead of being
-    // replaced by a fabricated timestamp.
-    let Some(reauthenticated_at) = auth.session.reauthenticated_at else {
-        return product_write_denial(
-            shared,
-            auth,
-            Some(project_id),
-            path,
-            403,
-            PRODUCT_ERROR_FRESH_REAUTH_REQUIRED,
-        );
-    };
     let actor = format!("remote:{}", auth.session.device_id);
     // Fail closed before any store mutation when the configured redactor would
     // change the fixed-shape response of this decision (for example a secret in
@@ -4699,7 +4737,6 @@ fn handle_product_approval_decision(
         expected_scope_hash: &body.expected_scope_hash,
         actor: &actor,
         session_id: &auth.session.id,
-        reauthenticated_at,
     };
     match source.decide(&decision_request) {
         Ok(approval) => {
@@ -4798,12 +4835,7 @@ fn handle_stream(
     let mut sent_seq = 0u64;
     loop {
         let now = shared.clock.now_unix_seconds();
-        let still_active = shared
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .get(&auth.session.id)
-            .is_some_and(|s| s.is_active(now));
+        let still_active = shared.session_active(&auth.session.id, now);
         if !still_active || shared.shutdown.load(Ordering::SeqCst) {
             shared.audit(
                 Some(project_id),
@@ -4833,13 +4865,7 @@ fn handle_stream(
         }
         // Wait for new events or revocation; bounded poll checks the fake clock.
         let guard = shared.events.lock().expect("events lock");
-        if shared
-            .sessions
-            .lock()
-            .expect("sessions lock")
-            .get(&auth.session.id)
-            .is_some_and(|s| s.is_active(now))
-        {
+        if shared.session_active(&auth.session.id, now) {
             let _ = shared
                 .stream_cv
                 .wait_timeout(guard, Duration::from_millis(50));
@@ -4895,7 +4921,6 @@ mod tests {
     use tempfile::TempDir;
 
     const ENROLL_TOKEN: &str = "ENROLL_ONE_TIME_TOKEN_ABC";
-    const OWNER_REAUTH: &str = "owner-reauth-fixture-secret";
     const CANARY: &str = "CANARY_SECRET_B_9C4E";
     const NOW: i64 = 1_767_225_600;
 
@@ -4957,7 +4982,6 @@ mod tests {
             clock_dyn,
             audit,
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -5254,13 +5278,6 @@ mod tests {
         // by revoking device1 and verifying its requests and stream fail.
         let (status, _, _) = device1.send_raw(
             "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
-        let (status, _, _) = device1.send_raw(
-            "POST",
             "/api/v1/auth/revoke-session",
             &[],
             json!({"session_id": device1.session_id})
@@ -5275,24 +5292,20 @@ mod tests {
             b"",
         );
         assert_eq!(status, 401);
-        // Without fresh reauth, critical revocation fails.
-        let mut device3 = connect_tls(&server, cert_dir.path(), "localhost");
-        // enrollment token already consumed, so device3 cannot enroll; use a
-        // second server for the fresh-reauth test below instead.
-        let (status, _, _) = device3.send_raw("GET", "/health", &[], b"");
-        assert_eq!(status, 200);
         server.shutdown();
     }
 
     #[test]
-    fn critical_changes_require_fresh_reauth_and_csrf_replay_is_rejected() {
+    fn revocation_needs_no_password_and_csrf_replay_is_rejected() {
         let clock = Arc::new(FixedClock::new(NOW));
-        let (server, cert_dir, _audit_dir) = start_tls(clock.clone());
+        let (server, cert_dir, _audit_dir) = start_tls(clock);
         let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
         owner.enroll();
 
-        // Without reauth, a critical session revoke is refused.
-        let (status, _, _) = owner.send_raw(
+        // A cookie replay without the CSRF token changes nothing.
+        let mut thief = connect_tls(&server, cert_dir.path(), "localhost");
+        thief.cookie = owner.cookie.clone();
+        let (status, _, _) = thief.send_raw(
             "POST",
             "/api/v1/auth/revoke-session",
             &[],
@@ -5301,53 +5314,332 @@ mod tests {
                 .as_bytes(),
         );
         assert_eq!(status, 403);
-        // Stale reauth (fake clock advance) also fails.
-        let (status, _, _) = owner.send_raw(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
-        clock.set(1000 + REAUTH_WINDOW_SECONDS + 1);
         let (status, _, _) = owner.send_raw(
             "POST",
             "/api/v1/auth/revoke-session",
             &[],
-            json!({"session_id": "session-999"}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 403);
-
-        // A cookie replay without CSRF/Origin is rejected and changes nothing.
-        clock.set(1000);
-        let (status, _, _) = owner.send_raw(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
+            json!({"session_id": owner.session_id})
+                .to_string()
+                .as_bytes(),
         );
         assert_eq!(status, 200);
-        let cookie = owner.cookie.clone();
-        let addr = server.address().unwrap();
-        let cert_dir_path = cert_dir.path().to_path_buf();
-        let csrf = owner.csrf.clone();
-        let csrfless = {
-            let mut c = connect_tls(&server, &cert_dir_path, "localhost");
-            c.cookie = cookie;
-            c.csrf = String::new();
-            let (status, _, _) = c.send_raw(
-                "POST",
-                "/api/v1/projects/project-a/tasks/task-1/control",
-                &[],
-                json!({"action": "pause", "expected_version": 1})
-                    .to_string()
-                    .as_bytes(),
+        let (status, _, _) = owner.send_raw("GET", "/api/v1/auth/session", &[], b"");
+        assert_eq!(status, 401);
+        server.shutdown();
+    }
+
+    fn start_with_session_store(
+        clock: Arc<FixedClock>,
+        dir: &Path,
+        read_only: bool,
+    ) -> RunningServer {
+        start_with_stores(clock, dir, read_only, None)
+    }
+
+    fn start_with_stores(
+        clock: Arc<FixedClock>,
+        dir: &Path,
+        read_only: bool,
+        tokens: Option<Arc<EnrollmentTokenStore>>,
+    ) -> RunningServer {
+        struct SharedClock(Arc<FixedClock>);
+        impl Clock for SharedClock {
+            fn now_unix_seconds(&self) -> i64 {
+                self.0.now_unix_seconds()
+            }
+        }
+        let clock: Arc<dyn Clock> = Arc::new(SharedClock(clock));
+        let audit = Arc::new(AuditLog::open(&dir.join("audit.db"), clock.clone()).unwrap());
+        let mut config = RemoteConfig::loopback("127.0.0.1:0".parse().unwrap());
+        config.allowed_origins = vec!["http://app.local".into()];
+        config.allowed_projects = vec!["project-a".into()];
+        config.product_read_only = read_only;
+        let store = Arc::new(SessionStore::open(&dir.join("sessions.sqlite")).unwrap());
+        start_server_with_product(
+            config,
+            clock,
+            audit,
+            Redactor::new([CANARY]).unwrap(),
+            ENROLL_TOKEN.into(),
+            None,
+            None,
+            None,
+            tokens,
+            Some(store),
+        )
+        .unwrap()
+    }
+
+    /// Sends one request on a plain connection; returns status, head and body.
+    fn exchange(
+        server: &RunningServer,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, String) {
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: app.local\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("Content-Length: 0\r\n\r\n");
+        let text = plain_request(server.address().unwrap(), &request);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap();
+        (status, head.to_string(), body.to_string())
+    }
+
+    fn pair(server: &RunningServer) -> (String, Value) {
+        let (status, head, body) = exchange(
+            server,
+            "POST",
+            "/api/v1/auth/enroll",
+            &[("X-Enrollment-Token", ENROLL_TOKEN)],
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000"));
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let cookie = format!(
+            "{SESSION_COOKIE}={}",
+            value["cookie_value"].as_str().unwrap()
+        );
+        (cookie, value)
+    }
+
+    const SAME_ORIGIN: (&str, &str) = ("Sec-Fetch-Site", "same-origin");
+
+    #[test]
+    fn a_paired_session_survives_restarts_until_revoked_or_idle_for_30_days() {
+        let clock = Arc::new(FixedClock::new(NOW));
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_with_session_store(clock.clone(), dir.path(), false);
+        let (cookie, enrolled) = pair(&server);
+        server.shutdown();
+
+        // Restart: same token file, same cookie, no new token.
+        let server = start_with_session_store(clock.clone(), dir.path(), false);
+        let (status, _, body) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[("Cookie", &cookie), SAME_ORIGIN],
+        );
+        assert_eq!(status, 200, "{body}");
+        let recovered: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(recovered["csrf_token"], enrolled["csrf_token"]);
+        assert_eq!(recovered["session_id"], enrolled["session_id"]);
+        assert_eq!(recovered["projects"], json!(["project-a"]));
+        // The consumed one-time token pairs nothing after the restart.
+        let (status, _, _) = exchange(
+            &server,
+            "POST",
+            "/api/v1/auth/enroll",
+            &[("X-Enrollment-Token", ENROLL_TOKEN)],
+        );
+        assert_eq!(status, 401);
+
+        // Use slides the idle expiry.
+        let day = 24 * 60 * 60;
+        for elapsed in [29 * day, 58 * day] {
+            clock.set(NOW + elapsed);
+            let (status, _, _) = exchange(
+                &server,
+                "GET",
+                SESSION_PATH,
+                &[("Cookie", &cookie), SAME_ORIGIN],
             );
-            status
+            assert_eq!(status, 200);
+        }
+        clock.set(NOW + 58 * day + SESSION_IDLE_TTL_SECONDS);
+        let (status, _, _) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[("Cookie", &cookie), SAME_ORIGIN],
+        );
+        assert_eq!(status, 401);
+        server.shutdown();
+        let bytes = std::fs::read(dir.path().join("sessions.sqlite")).unwrap();
+        let raw = cookie.split_once('=').unwrap().1;
+        assert!(!bytes.windows(raw.len()).any(|w| w == raw.as_bytes()));
+    }
+
+    #[test]
+    fn a_consumed_bootstrap_token_stays_dead_when_a_token_store_is_added_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::new(NOW));
+        let server = start_with_session_store(clock.clone(), dir.path(), true);
+        pair(&server);
+        server.shutdown();
+        let tokens =
+            Arc::new(EnrollmentTokenStore::open(&dir.path().join("tokens.sqlite")).unwrap());
+        let server = start_with_stores(clock, dir.path(), true, Some(tokens));
+        let (status, _, body) = exchange(
+            &server,
+            "POST",
+            "/api/v1/auth/enroll",
+            &[("X-Enrollment-Token", ENROLL_TOKEN)],
+        );
+        assert_eq!(status, 401, "{body}");
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_token_used_while_the_token_store_was_off_is_not_accepted_when_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::new(NOW));
+        let store = || {
+            Some(Arc::new(
+                EnrollmentTokenStore::open(&dir.path().join("tokens.sqlite")).unwrap(),
+            ))
         };
-        assert_eq!(csrfless, 403);
-        let _ = addr;
-        let _ = csrf;
+        // Imported as pending, then used without the token store.
+        start_with_stores(clock.clone(), dir.path(), true, store()).shutdown();
+        let server = start_with_session_store(clock.clone(), dir.path(), true);
+        pair(&server);
+        server.shutdown();
+        let server = start_with_stores(clock, dir.path(), true, store());
+        let (status, _, body) = exchange(
+            &server,
+            "POST",
+            "/api/v1/auth/enroll",
+            &[("X-Enrollment-Token", ENROLL_TOKEN)],
+        );
+        assert_eq!(status, 401, "{body}");
+        server.shutdown();
+    }
+
+    #[test]
+    fn only_requests_of_the_own_page_extend_the_idle_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::new(NOW));
+        let server = start_with_session_store(clock.clone(), dir.path(), true);
+        let (cookie, _) = pair(&server);
+        let expires = || {
+            SessionStore::open(&dir.path().join("sessions.sqlite"))
+                .unwrap()
+                .list()
+                .unwrap()[0]
+                .expires_at
+        };
+        let paired_until = expires();
+        clock.set(NOW + 3600);
+        for site in ["same-site", "cross-site"] {
+            exchange(
+                &server,
+                "GET",
+                SESSION_PATH,
+                &[("Cookie", &cookie), ("Sec-Fetch-Site", site)],
+            );
+            assert_eq!(expires(), paired_until, "{site}");
+        }
+        let (status, head, _) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[("Cookie", &cookie), SAME_ORIGIN],
+        );
+        assert_eq!(status, 200);
+        assert_eq!(expires(), paired_until + 3600);
+        // Recovery never replaces the cookie, so a late answer cannot undo a
+        // newer pairing.
+        assert!(!head.contains("Set-Cookie"), "{head}");
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_restart_for_another_project_narrows_the_stored_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::new(NOW));
+        let server = start_with_session_store(clock.clone(), dir.path(), true);
+        let (cookie, _) = pair(&server);
+        server.shutdown();
+        rusqlite::Connection::open(dir.path().join("sessions.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE device_sessions SET allowed_projects = '[\"project-old\"]'",
+                [],
+            )
+            .unwrap();
+        let server = start_with_session_store(clock, dir.path(), true);
+        let (status, _, body) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[("Cookie", &cookie), SAME_ORIGIN],
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("\"projects\":[]"), "{body}");
+        server.shutdown();
+    }
+
+    #[test]
+    fn csrf_recovery_refuses_other_sites_and_anonymous_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_with_session_store(Arc::new(FixedClock::new(NOW)), dir.path(), true);
+        let (cookie, enrolled) = pair(&server);
+        let csrf = enrolled["csrf_token"].as_str().unwrap();
+        let cookie = ("Cookie", cookie.as_str());
+        for headers in [
+            vec![cookie, ("Sec-Fetch-Site", "cross-site")],
+            vec![cookie, ("Sec-Fetch-Site", "same-site")],
+            vec![cookie, ("Sec-Fetch-Site", "none")],
+            // An allowlisted Origin does not override a cross-site marker.
+            vec![
+                cookie,
+                ("Sec-Fetch-Site", "cross-site"),
+                ("Origin", "http://app.local"),
+            ],
+            vec![cookie, ("Origin", "http://evil.test")],
+            vec![cookie],
+        ] {
+            let (status, head, body) = exchange(&server, "GET", SESSION_PATH, &headers);
+            assert_eq!(status, 403, "{headers:?}");
+            assert!(!body.contains(csrf));
+            assert!(!head.to_lowercase().contains("access-control-"));
+        }
+        let (status, head, body) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[cookie, ("Origin", "http://app.local")],
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains(csrf));
+        assert!(head.contains("Cache-Control: no-store"));
+        assert!(!head.to_lowercase().contains("access-control-"));
+        // Unpaired page loads are answered 401 and never lock the peer out.
+        for _ in 0..25 {
+            let (status, _, body) = exchange(&server, "GET", SESSION_PATH, &[SAME_ORIGIN]);
+            assert_eq!(status, 204);
+            assert!(body.is_empty());
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn revocation_also_on_a_read_only_service_stays_after_restart() {
+        let clock = Arc::new(FixedClock::new(NOW));
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_with_session_store(clock.clone(), dir.path(), true);
+        let (cookie, enrolled) = pair(&server);
+        let session = enrolled["session_id"].as_str().unwrap().to_string();
+        let csrf = enrolled["csrf_token"].as_str().unwrap().to_string();
+        let body = json!({"session_id": session}).to_string();
+        let request = format!(
+            "POST /api/v1/auth/revoke-session HTTP/1.1\r\nHost: app.local\r\nOrigin: http://app.local\r\nCookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = plain_request(server.address().unwrap(), &request);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        server.shutdown();
+        let server = start_with_session_store(clock, dir.path(), true);
+        let (status, _, _) = exchange(
+            &server,
+            "GET",
+            SESSION_PATH,
+            &[("Cookie", &cookie), SAME_ORIGIN],
+        );
+        assert_eq!(status, 401);
         server.shutdown();
     }
 
@@ -5437,13 +5729,6 @@ mod tests {
         );
 
         // Owner grants interactive scope only to the named session/project/scope.
-        let (status, _, _) = owner.send_raw(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
         let (status, _, _) = owner.send_raw(
             "POST",
             "/api/v1/admin/interactive-grants",
@@ -5536,13 +5821,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         let (status, _, _) = owner.send_raw(
             "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
-        let (status, _, _) = owner.send_raw(
-            "POST",
             "/api/v1/auth/revoke-session",
             &[],
             json!({"session_id": owner.session_id})
@@ -5603,7 +5881,6 @@ mod tests {
             clock_dyn,
             audit,
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -5656,7 +5933,6 @@ mod tests {
             clock,
             Arc::clone(&audit),
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -5770,7 +6046,6 @@ mod tests {
             clock_dyn.clone(),
             Arc::clone(&audit),
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -5832,7 +6107,6 @@ mod tests {
             clock_dyn.clone(),
             audit,
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -5856,12 +6130,10 @@ mod tests {
         // A live session presented by the untrusted peer is still refused by
         // the host check: the session alone is not enough.
         seed_session(&server2.shared, "tok-seeded", "session-s", "device-s");
-        let body = json!({"password": OWNER_REAUTH}).to_string();
         let spoofed = plain_request(
             addr2,
             &format!(
-                "POST /api/v1/auth/reauth HTTP/1.1\r\nHost: app.example.test\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\nOrigin: https://app.example.test\r\nCookie: {SESSION_COOKIE}=tok-seeded\r\nX-CSRF-Token: csrf-test\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
+                "GET /api/v1/auth/session HTTP/1.1\r\nHost: app.example.test\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\nSec-Fetch-Site: same-origin\r\nCookie: {SESSION_COOKIE}=tok-seeded\r\n\r\n"
             ),
         );
         assert!(
@@ -5870,11 +6142,7 @@ mod tests {
         );
         assert!(spoofed.contains("host or proxy not allowed"), "{spoofed}");
         assert!(!spoofed.contains("Set-Cookie"), "{spoofed}");
-        assert!(
-            server2.shared.sessions.lock().unwrap()["session-s"]
-                .reauthenticated_at
-                .is_none()
-        );
+        assert!(!spoofed.contains("csrf_token"), "{spoofed}");
         server2.shutdown();
     }
 
@@ -5911,10 +6179,9 @@ mod tests {
             clock: clock_dyn,
             audit: audit.clone(),
             redactor: Redactor::new([CANARY]).unwrap(),
-            owner_reauth_secret: OWNER_REAUTH.into(),
             enrollment_tokens: Mutex::new(vec![ENROLL_TOKEN.into()]),
             enrollment_store: None,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(SessionStore::in_memory().unwrap()),
             events: Mutex::new(Vec::new()),
             next_event_seq: Mutex::new(1),
             stream_cv: Condvar::new(),
@@ -5948,46 +6215,20 @@ mod tests {
 
     fn seed_session(shared: &Shared, token: &str, id: &str, device: &str) {
         let now = shared.clock.now_unix_seconds();
-        shared.sessions.lock().expect("sessions lock").insert(
-            id.to_string(),
-            Session {
-                id: id.into(),
+        shared
+            .sessions
+            .insert(&SessionRecord {
+                token_hash: token_hash(token),
+                session_id: id.into(),
                 device_id: device.into(),
                 device_name: "test".into(),
-                role: Role::Owner,
+                role: "owner".into(),
                 created_at: now,
                 expires_at: now + 3600,
-                csrf_token: "csrf-test".into(),
-                session_token: token.into(),
                 revoked: false,
-                reauthenticated_at: None,
                 allowed_projects: vec!["project-a".into()],
-            },
-        );
-    }
-
-    fn reauth(shared: &Shared, peer: &str, password: &str) -> HttpResponse {
-        let req = request(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[
-                ("cookie", &format!("{SESSION_COOKIE}=tok-{peer}")),
-                ("x-csrf-token", "csrf-test"),
-                ("origin", "https://localhost"),
-            ],
-            json!({"password": password}).to_string().as_bytes(),
-        );
-        let auth = AuthOutcome {
-            session: shared
-                .sessions
-                .lock()
-                .unwrap()
-                .values()
-                .find(|s| s.session_token == format!("tok-{peer}"))
-                .cloned()
-                .unwrap(),
-        };
-        route(shared, &req, &auth, peer)
+            })
+            .expect("seed session");
     }
 
     fn enroll_attempt(shared: &Shared, peer: &str, token: &str) -> HttpResponse {
@@ -5998,86 +6239,6 @@ mod tests {
             b"",
         );
         handle_enroll(shared, &req, peer).response
-    }
-
-    #[test]
-    fn reauth_failures_lock_the_peer_out_and_a_correct_secret_is_refused_while_locked() {
-        let clock = Arc::new(FixedClock::new(NOW));
-        let dir = tempfile::tempdir().unwrap();
-        let (shared, audit) = direct_shared(clock.clone(), dir.path());
-        seed_session(&shared, "tok-peer-a", "session-a", "device-a");
-        seed_session(&shared, "tok-peer-b", "session-b", "device-b");
-
-        // Positive control: the correct secret succeeds when not locked.
-        let ok = reauth(&shared, "peer-b", OWNER_REAUTH);
-        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
-
-        // 10 wrong secrets stay under the threshold.
-        for _ in 0..10 {
-            let r = reauth(&shared, "peer-a", "wrong-secret");
-            assert_eq!(r.status, 401);
-        }
-        // The 11th failure crosses the threshold and is answered with 429.
-        let r = reauth(&shared, "peer-a", "wrong-secret");
-        assert_eq!(r.status, 429);
-        assert!(shared.auth_locked_out("peer-a", clock.now_unix_seconds()));
-        // A locked-out peer is refused before the secret check: even the
-        // correct secret gets the fixed 429, no oracle.
-        let locked = reauth(&shared, "peer-a", OWNER_REAUTH);
-        assert_eq!(locked.status, 429);
-        assert!(
-            shared.sessions.lock().unwrap()["session-a"]
-                .reauthenticated_at
-                .is_none()
-        );
-        assert_eq!(
-            locked.body,
-            json!({"error": "too many authentication failures"})
-                .to_string()
-                .as_bytes()
-        );
-        // The second peer is unaffected.
-        let other = reauth(&shared, "peer-b", OWNER_REAUTH);
-        assert_eq!(other.status, 200);
-        // After the 60 s window elapses the peer can try again.
-        clock.set(NOW + 61);
-        assert!(!shared.auth_locked_out("peer-a", clock.now_unix_seconds()));
-        let again = reauth(&shared, "peer-a", OWNER_REAUTH);
-        assert_eq!(
-            again.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&again.body)
-        );
-
-        // Audit: fixed reasons, metadata only; the lockout refusal carries the
-        // fixed auth_lockout reason and no secret is echoed.
-        let entries = audit.entries().unwrap();
-        let lockouts = entries
-            .iter()
-            .filter(|e| {
-                e.action == "auth_failure"
-                    && e.detail.to_string().contains("\"reason\":\"auth_lockout\"")
-            })
-            .count();
-        assert_eq!(lockouts, 1);
-        assert!(
-            entries
-                .iter()
-                .filter(|e| e.action == "auth_failure")
-                .all(|e| e
-                    .detail
-                    .to_string()
-                    .contains("\"reason\":\"reauth_failed\"")
-                    || e.detail.to_string().contains("\"reason\":\"auth_lockout\""))
-        );
-        assert!(
-            !entries
-                .iter()
-                .any(|e| format!("{e:?}").contains("wrong-secret")
-                    || format!("{e:?}").contains(OWNER_REAUTH))
-        );
-        assert!(!String::from_utf8_lossy(&locked.body).contains(OWNER_REAUTH));
     }
 
     #[test]
@@ -6111,11 +6272,11 @@ mod tests {
                 .any(|t| t == ENROLL_TOKEN),
             "locked-out request must not consume the token"
         );
-        assert!(shared.sessions.lock().unwrap().is_empty());
+        assert!(shared.sessions.list().unwrap().is_empty());
         // Positive control: the same token still works from an unlocked peer.
         let ok = enroll_attempt(&shared, "peer-b", ENROLL_TOKEN);
         assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
-        assert_eq!(shared.sessions.lock().unwrap().len(), 1);
+        assert_eq!(shared.sessions.list().unwrap().len(), 1);
         // The token is now consumed; a later attempt from any peer fails 401.
         let again = enroll_attempt(&shared, "peer-c", ENROLL_TOKEN);
         assert_eq!(again.status, 401);
@@ -6150,7 +6311,7 @@ mod tests {
         let r = enroll_attempt(&shared, "peer-a", &canary_token);
         assert_eq!(r.status, 401);
         assert!(!String::from_utf8_lossy(&r.body).contains(CANARY));
-        let r = reauth(&shared, "peer-a", CANARY);
+        let r = enroll_attempt(&shared, "peer-a", CANARY);
         assert_eq!(r.status, 401);
         assert!(!String::from_utf8_lossy(&r.body).contains(CANARY));
 
@@ -6182,7 +6343,7 @@ mod tests {
         }
         for r in [
             enroll_attempt(&shared, "peer-a", &canary_token),
-            reauth(&shared, "peer-a", CANARY),
+            enroll_attempt(&shared, "peer-a", CANARY),
         ] {
             assert_eq!(r.status, 429);
             assert!(!String::from_utf8_lossy(&r.body).contains(CANARY));
@@ -6216,24 +6377,18 @@ mod tests {
     }
 
     #[test]
-    fn enroll_reauth_and_session_failures_share_one_counter_that_success_keeps() {
+    fn enroll_and_session_failures_share_one_counter_that_success_keeps() {
         let clock = Arc::new(FixedClock::new(NOW));
         let dir = tempfile::tempdir().unwrap();
         let (shared, _audit) = direct_shared(clock, dir.path());
-        seed_session(&shared, "tok-peer-a", "session-a", "device-a");
 
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert_eq!(enroll_attempt(&shared, "peer-a", "wrong").status, 401);
-        }
-        for _ in 0..3 {
-            assert_eq!(reauth(&shared, "peer-a", "wrong").status, 401);
             assert_eq!(anonymous_attempt(&shared, "peer-a"), 401);
         }
         // Ten failures: successes are still served and reset nothing.
-        assert_eq!(reauth(&shared, "peer-a", OWNER_REAUTH).status, 200);
         assert_eq!(enroll_attempt(&shared, "peer-a", ENROLL_TOKEN).status, 200);
-        assert_eq!(reauth(&shared, "peer-a", "wrong").status, 429);
-        assert_eq!(reauth(&shared, "peer-a", OWNER_REAUTH).status, 429);
+        assert_eq!(enroll_attempt(&shared, "peer-a", "wrong").status, 429);
         assert_eq!(enroll_attempt(&shared, "peer-a", "wrong").status, 429);
     }
 
@@ -6261,7 +6416,6 @@ mod tests {
         let clock = Arc::new(FixedClock::new(NOW));
         let dir = tempfile::tempdir().unwrap();
         let (shared, audit) = direct_shared(clock, dir.path());
-        seed_session(&shared, "tok-peer-a", "session-a", "device-a");
         // A large body widens the gap between lockout check and record.
         let wrong = "x".repeat(1 << 20);
         let start = std::sync::Barrier::new(32);
@@ -6269,11 +6423,14 @@ mod tests {
             for _ in 0..32 {
                 scope.spawn(|| {
                     start.wait();
-                    reauth(&shared, "peer-a", &wrong);
+                    enroll_attempt(&shared, "peer-a", &wrong);
                 });
             }
         });
-        assert_eq!(audit_reasons(&audit, "reauth_failed"), 11);
+        assert_eq!(
+            audit_reasons(&audit, "invalid_or_used_enrollment_token"),
+            11
+        );
         assert_eq!(audit_reasons(&audit, "auth_lockout"), 21);
     }
 
@@ -6383,7 +6540,6 @@ mod tests {
             clock_dyn.clone(),
             Arc::clone(&audit),
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -6412,7 +6568,6 @@ mod tests {
             clock_dyn.clone(),
             Arc::clone(&audit),
             Redactor::new([CANARY]).unwrap(),
-            OWNER_REAUTH.into(),
             ENROLL_TOKEN.into(),
         )
         .unwrap();
@@ -6451,7 +6606,7 @@ mod tests {
         for refused_by in [&server, &server2] {
             let tokens = refused_by.shared.enrollment_tokens.lock().unwrap();
             assert_eq!(*tokens, [ENROLL_TOKEN]);
-            assert!(refused_by.shared.sessions.lock().unwrap().is_empty());
+            assert!(refused_by.shared.sessions.list().unwrap().is_empty());
         }
 
         // Positive control: trusted proxy + allowed Host succeeds.
@@ -6508,13 +6663,6 @@ mod tests {
         let (server, cert_dir, _audit_dir) = start_tls(clock.clone());
         let mut device1 = connect_tls(&server, cert_dir.path(), "localhost");
         device1.enroll();
-        let (status, _, _) = device1.send_raw(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
         let (status, _, body) =
             device1.send_raw("POST", "/api/v1/admin/device-enrollments", &[], b"{}");
         assert_eq!(status, 200);
@@ -6536,13 +6684,6 @@ mod tests {
         device2.session_id = v["session_id"].as_str().unwrap().to_string();
         assert_ne!(device1.session_id, device2.session_id);
         // device2 revokes device1; device1 loses access, device2 still works.
-        let (status, _, _) = device2.send_raw(
-            "POST",
-            "/api/v1/auth/reauth",
-            &[],
-            json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-        );
-        assert_eq!(status, 200);
         let (status, _, _) = device2.send_raw(
             "POST",
             "/api/v1/auth/revoke-session",
@@ -6571,7 +6712,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         // Advance the fake clock past session expiry for device2.
-        clock.set(NOW + 3601);
+        clock.set(NOW + SESSION_IDLE_TTL_SECONDS + 1);
         let (status, _, _) = device2.send_raw(
             "POST",
             "/api/v1/projects/project-a/tasks/task-1/control",
@@ -6698,9 +6839,9 @@ mod tests {
                 clock_dyn,
                 audit,
                 Redactor::new(secrets).unwrap(),
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 product,
+                None,
                 None,
             )
             .unwrap();
@@ -6747,7 +6888,7 @@ mod tests {
             assert_eq!(
                 headers.get("set-cookie"),
                 Some(&format!(
-                    "impkeeper_session={}; HttpOnly; Secure; SameSite=Strict; Path=/",
+                    "impkeeper_session={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000",
                     client.cookie
                 )),
                 "enrollment must set the secure session cookie exactly once"
@@ -6840,7 +6981,7 @@ mod tests {
 
             // Read-only surface: every write, admin, reauth, unknown and
             // non-GET route is refused.
-            let denied_routes: [(&str, &str, &str); 14] = [
+            let denied_routes: [(&str, &str, &str); 12] = [
                 (
                     "POST",
                     "/api/v1/projects/project-x/tasks/task-x/control",
@@ -6862,9 +7003,7 @@ mod tests {
                     "/api/v1/emergency-stop/release",
                     r#"{"expected_version":1,"selected":[]}"#,
                 ),
-                ("POST", "/api/v1/auth/reauth", r#"{"password":"owner"}"#),
                 ("POST", "/api/v1/admin/device-enrollments", "{}"),
-                ("POST", "/api/v1/auth/revoke-session", "{}"),
                 ("POST", "/api/v1/projects/project-x/interactive/start", "{}"),
                 ("GET", "/api/v1/auth/reauth", ""),
                 ("GET", "/api/v1/unknown", ""),
@@ -7354,13 +7493,6 @@ mod tests {
             // Revoking the session closes every active stream.
             let (status, _, _) = owner.send_raw(
                 "POST",
-                "/api/v1/auth/reauth",
-                &[],
-                json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-            );
-            assert_eq!(status, 200);
-            let (status, _, _) = owner.send_raw(
-                "POST",
                 "/api/v1/auth/revoke-session",
                 &[],
                 json!({"session_id": owner.session_id})
@@ -7525,7 +7657,7 @@ mod tests {
             // state-changing requests or on a non-GET request to the stream
             // path; every such request still needs an allowlisted Origin.
             for (method, path, label) in [
-                ("POST", "/api/v1/auth/reauth", "post reauth"),
+                ("POST", "/api/v1/auth/session", "post session"),
                 ("POST", target, "post stream path"),
                 ("PUT", target, "put stream path"),
                 ("PATCH", target, "patch stream path"),
@@ -7700,7 +7832,7 @@ mod tests {
                 .collect();
             assert_eq!(seqs, vec![pruned_floor, pruned_floor + 1]);
             // Session expiry closes an open product stream on the next poll.
-            clock.set(NOW + 3601);
+            clock.set(NOW + SESSION_IDLE_TTL_SECONDS + 1);
             join_with_timeout(handle, 5000);
             server.shutdown();
             let audit = AuditLog::open(
@@ -8117,7 +8249,6 @@ mod tests {
                 clock_dyn,
                 audit,
                 redactor.clone(),
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 Arc::new(StorageProductData::new(product_db)),
                 Some(Arc::new(StorageProductControl::new(
@@ -8127,19 +8258,10 @@ mod tests {
                 ))),
                 None,
                 store,
+                None,
             )
             .unwrap();
             (server, cert_dir, audit_dir)
-        }
-
-        fn reauth(owner: &mut TlsClient) {
-            let (status, _, body) = owner.send_raw(
-                "POST",
-                "/api/v1/auth/reauth",
-                &[],
-                json!({"password": OWNER_REAUTH}).to_string().as_bytes(),
-            );
-            assert_eq!(status, 200, "reauth: {}", String::from_utf8_lossy(&body));
         }
 
         #[test]
@@ -8170,8 +8292,10 @@ mod tests {
 
             // Non-owner sessions are refused on the new admin routes.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, body) =
                 owner.send_raw("GET", "/api/v1/admin/device-enrollments", &[], b"");
@@ -8199,23 +8323,13 @@ mod tests {
                 json!({"error": "owner required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
-            // Reissue needs fresh reauthentication and an empty query/body.
-            let (status, _, body) = owner.send_raw(
-                "POST",
-                "/api/v1/admin/device-enrollments/reissue",
-                &[],
-                b"{}",
-            );
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"error": "fresh reauthentication required"})
-            );
-            reauth(&mut owner);
+            // Reissue needs an empty query and body.
             let (status, _, body) = owner.send_raw(
                 "POST",
                 "/api/v1/admin/device-enrollments/reissue?extra=1",
@@ -8289,7 +8403,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             let (status, _, body) =
                 owner.send_raw("GET", "/api/v1/admin/device-enrollments", &[], b"");
@@ -8493,7 +8606,7 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            // No fresh reauthentication is required for the read route.
+            // The read route needs no CSRF token.
             let allowed_before_read = allowed_audit_rows(&audit_dir.path().join("audit.db"));
             let (status, _, response) = owner.send_raw("GET", "/api/v1/emergency-stop", &[], b"");
             assert_eq!(
@@ -8521,7 +8634,6 @@ mod tests {
             for effect in effects {
                 assert_keys(effect, &PRODUCT_EMERGENCY_EFFECT_KEYS);
             }
-            reauth(&mut owner);
             let (status, _, response) =
                 owner.send_raw("POST", "/api/v1/emergency-stop", &[], b"{}");
             assert_eq!(
@@ -8577,11 +8689,11 @@ mod tests {
             // Project scope filters the report: only project-a rows reach a
             // project-a session.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) = owner.send_raw("GET", "/api/v1/emergency-stop", &[], b"");
             assert_eq!(status, 200);
@@ -8649,8 +8761,10 @@ mod tests {
                 json!({"error": "invalid_query"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) = owner.send_raw("GET", "/api/v1/emergency-stop", &[], b"");
             assert_eq!(status, 403);
@@ -8659,8 +8773,10 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) = anonymous.send_raw("GET", "/api/v1/emergency-stop", &[], b"");
@@ -8935,7 +9051,7 @@ mod tests {
             owner.enroll();
             let audit_path = audit_dir.path().join("audit.db");
 
-            // No fresh reauthentication is required for the read, and an
+            // The read needs no CSRF token, and an
             // allowed read adds no audit row.
             let allowed_before_read = allowed_audit_rows(&audit_path);
             let (status, _, response) =
@@ -8954,7 +9070,6 @@ mod tests {
             assert_eq!(value["settings"], json!([]));
             assert_eq!(value["truncated"], false);
 
-            reauth(&mut owner);
             let (status, _, response) = owner.send_raw(
                 "POST",
                 "/api/v1/projects/project-a/route-scope",
@@ -9045,11 +9160,11 @@ mod tests {
 
             // A session scoped to project-b sees no project-a settings.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-b"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-b/route-scope", &[], b"");
@@ -9078,11 +9193,11 @@ mod tests {
                 json!({"error": "project not allowed"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into(), "project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a", "project-b"]),
+                    owner.session_id
+                ));
             }
 
             // A pin change is refused with no row change; an invalid body is
@@ -9278,29 +9393,6 @@ mod tests {
             assert_eq!(settings[0]["pinned_model"], "model-x");
             assert_eq!(settings[0]["paid_fallback_authorized"], true);
 
-            // A session without fresh reauthentication is refused.
-            {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .reauthenticated_at = None;
-            }
-            let (status, _, response) = owner.send_raw(
-                "POST",
-                "/api/v1/projects/project-a/route-scope",
-                &[],
-                route_scope_set_body("task", "task-new", "automatic", "standard")
-                    .to_string()
-                    .as_bytes(),
-            );
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&response).unwrap(),
-                json!({"error": "fresh_reauth_required"})
-            );
-
-            reauth(&mut owner);
             // Keeping the stored pin pair allows a non-pin update.
             let mut keep_pin = route_scope_set_body("task", "task-pinned", "pinned", "standard");
             keep_pin["pinned_provider"] = json!("provider-a");
@@ -9459,8 +9551,10 @@ mod tests {
             );
             // Role and session guards.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/route-scope", &[], b"");
@@ -9483,8 +9577,10 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) =
@@ -9557,7 +9653,6 @@ mod tests {
                 json!({"error": "source_unavailable"})
             );
             assert!(!String::from_utf8_lossy(&response).contains(CANARY));
-            reauth(&mut canary_client);
             let (status, _, _) = canary_client.send_raw(
                 "POST",
                 "/api/v1/projects/project-a/route-scope",
@@ -9614,7 +9709,6 @@ mod tests {
             let mut unavailable =
                 connect_tls(&unavailable_server, unavailable_cert.path(), "localhost");
             unavailable.enroll();
-            reauth(&mut unavailable);
             let (status, _, response) =
                 unavailable.send_raw("GET", "/api/v1/projects/project-a/route-scope", &[], b"");
             assert_eq!(status, 503);
@@ -9725,7 +9819,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[CANARY]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let mut body = route_scope_set_body("agent", "agent-1", "automatic", "standard");
             body["allowed_providers"] = json!([CANARY]);
             let (status, _, response) = owner.send_raw(
@@ -10179,14 +10272,10 @@ mod tests {
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) = anonymous.send_raw("GET", &ok, &[], b"");
             assert_eq!(status, 401);
-            server
-                .shared
-                .sessions
-                .lock()
-                .expect("sessions lock")
-                .get_mut(&owner.session_id)
-                .expect("session")
-                .revoked = true;
+            server.shared.sessions.execute_for_test(&format!(
+                "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                owner.session_id
+            ));
             let (status, _, _) = owner.send_raw("GET", &ok, &[], b"");
             assert_eq!(status, 401);
             server.shutdown();
@@ -10358,8 +10447,10 @@ mod tests {
 
             // Non-owner role is refused and audited.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/quota-usage", &[], b"");
@@ -10370,18 +10461,20 @@ mod tests {
             );
             assert_eq!(blocked_count("owner_required"), 1);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
             // A session scoped to project-b cannot read project-a and sees only
             // its own project's snapshots.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-b"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/quota-usage", &[], b"");
@@ -10400,30 +10493,28 @@ mod tests {
             assert_eq!(other_snapshots[0]["scope_ref"], "foreign:acct");
             assert!(!String::from_utf8_lossy(&response).contains("openai:acct-1"));
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into(), "project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a", "project-b"]),
+                    owner.session_id
+                ));
             }
 
             // Revoked session and anonymous requests are the inherited 401.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = true;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, _) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/quota-usage", &[], b"");
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) =
@@ -10659,7 +10750,7 @@ mod tests {
             let value: Value = serde_json::from_slice(&response).unwrap();
             assert_keys(&value, &PRODUCT_EXTENSIONS_RESPONSE_KEYS);
             assert_eq!(value["contract_version"], PRODUCT_API_CONTRACT_VERSION);
-            assert_eq!(value["contract_version"], 17);
+            assert_eq!(value["contract_version"], 18);
             assert_eq!(value["project_id"], "project-a");
             assert_eq!(value["truncated"], false);
             let rows = value["extensions"].as_array().unwrap();
@@ -10690,11 +10781,11 @@ mod tests {
 
             // Project-b sees only its own install.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into(), "project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a", "project-b"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-b/extensions", &[], b"");
@@ -10705,11 +10796,11 @@ mod tests {
             assert!(String::from_utf8_lossy(&response).contains("foreign-ext"));
             assert!(!String::from_utf8_lossy(&response).contains("approval-route-ref"));
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a"]),
+                    owner.session_id
+                ));
             }
 
             // Non-empty query is refused and audited.
@@ -10729,8 +10820,10 @@ mod tests {
             // No owner-role gate: a non-owner session of the allowed project
             // reads the same metadata-only listing.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/extensions", &[], b"");
@@ -10741,20 +10834,22 @@ mod tests {
                 String::from_utf8_lossy(&response)
             );
             let member: Value = serde_json::from_slice(&response).unwrap();
-            assert_eq!(member["contract_version"], 17);
+            assert_eq!(member["contract_version"], 18);
             assert_eq!(member["project_id"], "project-a");
             assert_eq!(member["extensions"].as_array().unwrap().len(), 2);
             assert_eq!(blocked_count("owner_required"), 0);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-b"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/extensions", &[], b"");
@@ -10767,20 +10862,16 @@ mod tests {
 
             // Revoked session and anonymous requests are the inherited 401.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                let session = sessions.get_mut(&owner.session_id).expect("session");
-                session.allowed_projects = vec!["project-a".into()];
-                session.revoked = true;
+                server.shared.sessions.execute_for_test(&format!("UPDATE device_sessions SET allowed_projects = '{}', revoked = 1 WHERE session_id = '{}'", json!(["project-a"]), owner.session_id));
             }
             let (status, _, _) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/extensions", &[], b"");
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) =
@@ -10965,7 +11056,7 @@ mod tests {
                 (
                     200,
                     json!({
-                        "contract_version": 17,
+                        "contract_version": 18,
                         "project_id": "project-a",
                         "extensions": [],
                         "truncated": false,
@@ -11266,7 +11357,6 @@ mod tests {
                 clock_dyn,
                 audit,
                 redactor.clone(),
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 None,
                 Some(Arc::new(StorageProductControl::new(
@@ -11274,6 +11364,7 @@ mod tests {
                     control_clock,
                     redactor,
                 ))),
+                None,
                 None,
                 None,
             )
@@ -11486,7 +11577,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let body = json!({
                 "action": "pause",
                 "expected_version": 1,
@@ -11637,7 +11727,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let path = "/api/v1/projects/project-a/tasks/task-pause-bad/control";
             let control_body_with_checkpoint = json!({
                 "action": "stop",
@@ -11965,14 +12054,16 @@ mod tests {
             assert_eq!(status, 403);
             assert_eq!(value, json!({"error": "project not allowed"}));
 
-            // Authority order: anonymous, stale reauthentication and non-owner
+            // Authority order: anonymous and non-owner
             // role are refused before body parsing or storage.
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
             let (status, _, _) = anonymous.send_raw("POST", path, &[], b"not json");
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) = owner.send_raw("POST", path, &[], b"not json");
             assert_eq!(status, 403);
@@ -11981,30 +12072,13 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             // A valid pause still works after the non-owner refusal above left
             // no state behind.
-            let stale_dir = tempfile::tempdir().unwrap();
-            let stale_db_path = stale_dir.path().join("stale.sqlite");
-            let stale_server_clock = Arc::clone(&clock);
-            let stale_writer = open_writer(&stale_server_clock, &stale_db_path, 68);
-            let (stale_server, stale_cert_dir, _) =
-                start_product_control_server(Arc::clone(&clock), &stale_db_path, &[]);
-            let mut stale = connect_tls(&stale_server, stale_cert_dir.path(), "localhost");
-            stale.enroll();
-            let (status, _, response) = stale.send_raw("POST", path, &[], b"not json");
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&response).unwrap(),
-                json!({"error": "fresh_reauth_required"})
-            );
-            stale_server.shutdown();
-            assert!(matches!(
-                stale_writer.get_task("project-a", "task-pause-bad"),
-                Err(impkeeper_storage::error::StorageError::TaskNotFound { .. })
-            ));
             server.shutdown();
 
             // Missing control source fails closed; a read-only instance refuses
@@ -12059,7 +12133,6 @@ mod tests {
             let mut no_control =
                 connect_tls(&no_control_server, no_control_cert_dir.path(), "localhost");
             no_control.enroll();
-            reauth(&mut no_control);
             let (status, _, response) = no_control.send_raw(
                 "POST",
                 path,
@@ -12147,10 +12220,6 @@ mod tests {
                 let (status, _, response) = owner.send_raw("POST", &path, &[], body.as_bytes());
                 (status, serde_json::from_slice(&response).unwrap())
             };
-            let (status, value) = pause(&mut owner, "task-pause", 2);
-            assert_eq!(status, 403);
-            assert_eq!(value, json!({"error": "fresh_reauth_required"}));
-            reauth(&mut owner);
             for (task, version, label) in [
                 ("task-pause", 1, "version_conflict"),
                 ("task-bare", 1, "missing_checkpoint"),
@@ -12210,7 +12279,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[CANARY]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let checkpoint = pause_body(|cp| cp["goal"] = json!(format!("note {CANARY}")));
             // Positive control: the configured redactor changes this checkpoint
             // state, so the refusal below is the fail-closed route guard.
@@ -12259,7 +12327,7 @@ mod tests {
         }
 
         #[test]
-        fn product_api_task_submission_requires_fresh_reauth_and_validates_body() {
+        fn product_api_task_submission_requires_an_owner_and_validates_body() {
             let clock = Arc::new(FixedClock::new(NOW));
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("product.sqlite");
@@ -12269,28 +12337,12 @@ mod tests {
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
 
-            // No fresh reauthentication: refused before any task is written.
-            let (status, _, body) = owner.send_raw(
-                "POST",
-                "/api/v1/projects/project-a/tasks",
-                &[],
-                br#"{"task_id":"task-new"}"#,
-            );
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"error": "fresh_reauth_required"})
-            );
-            assert!(matches!(
-                writer.get_task("project-a", "task-new"),
-                Err(impkeeper_storage::error::StorageError::TaskNotFound { .. })
-            ));
-
-            reauth(&mut owner);
             // A non-owner session is refused before body parsing or storage.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, response) =
                 owner.send_raw("POST", "/api/v1/projects/project-a/tasks", &[], b"not json");
@@ -12300,8 +12352,10 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, body) = owner.send_raw(
                 "POST",
@@ -12411,26 +12465,6 @@ mod tests {
                 json!({"error": "project not allowed"})
             );
 
-            // A stale reauthentication (outside the 120 s window) is refused
-            // before body parsing.
-            clock.set(NOW + REAUTH_WINDOW_SECONDS + 1);
-            for body in [
-                br#"{"task_id":"task-stale"}"#.as_slice(),
-                b"not json".as_slice(),
-            ] {
-                let (status, _, response) =
-                    owner.send_raw("POST", "/api/v1/projects/project-a/tasks", &[], body);
-                assert_eq!(status, 403);
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&response).unwrap(),
-                    json!({"error": "fresh_reauth_required"})
-                );
-            }
-            assert!(matches!(
-                writer.get_task("project-a", "task-stale"),
-                Err(impkeeper_storage::error::StorageError::TaskNotFound { .. })
-            ));
-
             server.shutdown();
             let audit = rusqlite::Connection::open(audit_dir.path().join("audit.db")).unwrap();
             let allowed: i64 = audit
@@ -12442,7 +12476,6 @@ mod tests {
                 .unwrap();
             assert_eq!(allowed, 1);
             for reason in [
-                "fresh_reauth_required",
                 "owner_required",
                 "invalid_body",
                 "task_already_exists",
@@ -12469,7 +12502,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             let goal = "Read the current project's report and cite src/validation.rs:27.";
             let body_text = json!({"task_id": "task-goal", "goal": goal}).to_string();
@@ -12678,7 +12710,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[CANARY]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             let overlong = "x".repeat(PRODUCT_MAX_GOAL_CHARS + 1);
             let canary_goal = format!("report the {CANARY} value");
@@ -12815,7 +12846,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[CANARY]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             let submit = |owner: &mut TlsClient, task: &str| -> Value {
                 let body_text =
@@ -12972,7 +13002,7 @@ mod tests {
             let (status, value, _) =
                 control(&mut owner, "task-emergency", "resume", paused_stop.version);
             assert_eq!(status, 409);
-            assert_eq!(value, json!({"error": "control_blocked"}));
+            assert_eq!(value, json!({"error": "emergency_stop_active"}));
             let stored = writer.get_task("project-a", "task-emergency").unwrap();
             assert_eq!(stored.status, TaskStatus::Paused);
             assert_eq!(stored.version, paused_stop.version);
@@ -13036,7 +13066,7 @@ mod tests {
                 "invalid_transition",
                 "missing_checkpoint",
                 "version_conflict",
-                "control_blocked",
+                "emergency_stop_active",
                 "not_found",
                 "invalid_body",
             ] {
@@ -13114,7 +13144,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, _, body) = owner.send_raw(
                 "POST",
                 "/api/v1/projects/project-a/tasks",
@@ -13184,7 +13213,6 @@ mod tests {
             let (server, cert_dir, _audit_dir) = start_tls(Arc::clone(&clock));
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             for (path, body) in [
                 ("/api/v1/emergency-stop", "{}"),
                 (
@@ -13257,23 +13285,12 @@ mod tests {
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
 
-            // No fresh reauthentication: refused before body parsing or storage.
-            let (status, _, body) = owner.send_raw(
-                "POST",
-                "/api/v1/projects/project-a/tasks/task-steer/steer",
-                &[],
-                b"not json",
-            );
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"error": "fresh_reauth_required"})
-            );
-            reauth(&mut owner);
             // A non-owner session is refused before body parsing or storage.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, body) = owner.send_raw(
                 "POST",
@@ -13287,8 +13304,10 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
             // Anonymous and revoked sessions are rejected on the new route.
@@ -13303,11 +13322,10 @@ mod tests {
             );
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = true;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, _) = owner.send_raw(
                 "POST",
@@ -13317,11 +13335,10 @@ mod tests {
             );
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
             let steer =
@@ -13675,21 +13692,6 @@ mod tests {
                 json!({"error": "project not allowed"})
             );
 
-            // A stale reauthentication is refused before body parsing.
-            clock.set(NOW + REAUTH_WINDOW_SECONDS + 1);
-            for body in [query_body.as_bytes(), b"not json".as_slice()] {
-                let (status, _, response) = owner.send_raw(
-                    "POST",
-                    "/api/v1/projects/project-a/tasks/task-steer/steer",
-                    &[],
-                    body,
-                );
-                assert_eq!(status, 403);
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&response).unwrap(),
-                    json!({"error": "fresh_reauth_required"})
-                );
-            }
             let unchanged = writer.get_task("project-a", "task-steer").unwrap();
             assert_eq!(unchanged.version, 2);
             assert_eq!(unchanged.steering_version, 1);
@@ -13720,7 +13722,6 @@ mod tests {
                         && object.get("action") == Some(&json!("steer")))
             );
             for reason in [
-                "fresh_reauth_required",
                 "owner_required",
                 "invalid_body",
                 "not_found",
@@ -13799,12 +13800,13 @@ mod tests {
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
             let device_id = {
-                let sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get(&owner.session_id)
-                    .expect("session")
+                server
+                    .shared
+                    .sessions
+                    .by_id(&owner.session_id)
+                    .unwrap()
+                    .unwrap()
                     .device_id
-                    .clone()
             };
             let actor = format!("remote:{device_id}");
 
@@ -13830,11 +13832,10 @@ mod tests {
             let (status, _, _) = anonymous.send_raw("POST", "/api/v1/emergency-stop", &[], b"{}");
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = true;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, _) = owner.send_raw(
                 "POST",
@@ -13844,23 +13845,18 @@ mod tests {
             );
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
-            // Missing fresh reauthentication (a malformed body proves the check
-            // precedes body parsing) and non-owner roles are refused; the stop
-            // stays inactive.
-            let (status, value, _) = activate(&mut owner, "not json");
-            assert_eq!(status, 403);
-            assert_eq!(value, json!({"error": "fresh_reauth_required"}));
-            reauth(&mut owner);
+            // Non-owner roles are refused; the stop stays inactive.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, value, _) = activate(&mut owner, "not json");
             assert_eq!(status, 403);
@@ -13872,8 +13868,10 @@ mod tests {
             assert_eq!(status, 403);
             assert_eq!(value, json!({"error": "owner_required"}));
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             assert!(!writer.emergency_stop_state().unwrap().active);
 
@@ -14036,11 +14034,11 @@ mod tests {
             // A project-scoped session cannot select another project's task;
             // body validation still precedes the scope check.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a"]),
+                    owner.session_id
+                ));
             }
             let (status, _, response) = release(
                 &mut owner,
@@ -14085,11 +14083,11 @@ mod tests {
             assert_eq!(value, json!({"error": "invalid_body"}));
             assert!(writer.emergency_stop_state().unwrap().active);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-a".into(), "project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-a", "project-b"]),
+                    owner.session_id
+                ));
             }
 
             // A valid release selects one halted task; the others stay halted.
@@ -14170,24 +14168,6 @@ mod tests {
                 Some("emergency_stop_not_released")
             );
 
-            // A stale reauthentication is refused before body parsing and
-            // leaves the stop state unchanged.
-            clock.set(NOW + REAUTH_WINDOW_SECONDS + 1);
-            for (path, body) in [
-                ("/api/v1/emergency-stop", "{}"),
-                ("/api/v1/emergency-stop", "not json"),
-                (
-                    "/api/v1/emergency-stop/release",
-                    r#"{"expected_version":4,"selected":[]}"#,
-                ),
-            ] {
-                let (status, _, response) = owner.send_raw("POST", path, &[], body.as_bytes());
-                assert_eq!(status, 403, "path {path} body {body}");
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&response).unwrap(),
-                    json!({"error": "fresh_reauth_required"})
-                );
-            }
             let state = writer.emergency_stop_state().unwrap();
             assert!(!state.active);
             assert_eq!(state.version, 4);
@@ -14236,7 +14216,6 @@ mod tests {
                     .is_some_and(|object| object.len() == 1 && object.contains_key("action"))
             );
             for reason in [
-                "fresh_reauth_required",
                 "owner_required",
                 "invalid_body",
                 "version_conflict",
@@ -14353,7 +14332,6 @@ mod tests {
                 clock_dyn,
                 audit,
                 redactor.clone(),
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 Arc::new(StorageProductData::new(product_db)),
                 Some(Arc::new(StorageProductControl::new(
@@ -14362,6 +14340,7 @@ mod tests {
                     redactor,
                 ))),
                 Some(approvals),
+                None,
                 None,
             )
             .unwrap();
@@ -14434,23 +14413,21 @@ mod tests {
             let audit = rusqlite::Connection::open(audit_dir.path().join("audit.db")).unwrap();
             // A revoked owner session is rejected on the inbox route.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = true;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, _) =
                 owner.send_raw("GET", "/api/v1/projects/project-a/approvals", &[], b"");
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
-            // The inbox read needs no fresh reauthentication and no CSRF token,
+            // The inbox read needs no CSRF token,
             // and a successful read is not audited.
             let audit_before: i64 = audit
                 .query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
@@ -14701,7 +14678,6 @@ mod tests {
                 .unwrap()
                 .scope_hash
                 .clone();
-            reauth(&mut owner);
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &stale_id, "deny", &stale_hash);
             assert_eq!(status, 200, "{value}");
@@ -14755,7 +14731,6 @@ mod tests {
             let audit = rusqlite::Connection::open(audit_dir.path().join("audit.db")).unwrap();
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             // approve is refused with the fixed label and no state change.
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &stale_id, "approve", &stale_hash);
@@ -14819,7 +14794,7 @@ mod tests {
         }
 
         #[test]
-        fn product_api_approval_decision_requires_fresh_reauth_and_binds_the_scope_hash() {
+        fn product_api_approval_decision_requires_an_owner_and_binds_the_scope_hash() {
             let clock = Arc::new(FixedClock::new(NOW));
             let store = Arc::new(ApprovalStore::new(box_clock(&clock)));
             let scope_low = approval_scope(
@@ -14867,7 +14842,7 @@ mod tests {
             let low = store.submit(scope_low.clone(), None, true).unwrap();
             let high = store.submit(scope_high.clone(), None, true).unwrap();
             let deny_id = store.submit(scope_deny.clone(), None, false).unwrap();
-            let hash_id = store.submit(scope_hash.clone(), None, true).unwrap();
+            let _hash_id = store.submit(scope_hash.clone(), None, true).unwrap();
             let expired_id = store
                 .submit(scope_expired.clone(), Some(NOW + 10), true)
                 .unwrap();
@@ -14889,22 +14864,12 @@ mod tests {
             let low_hash = scope_low.request_hash();
             let path = format!("/api/v1/projects/project-a/approvals/{low}/decision");
 
-            // No fresh reauthentication: refused before body parsing or store access.
-            let (status, _, body) = owner.send_raw("POST", &path, &[], b"not json");
-            assert_eq!(status, 403);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"error": "fresh_reauth_required"})
-            );
-            assert!(matches!(
-                store.get(&low).unwrap().status,
-                ApprovalStatus::Pending
-            ));
-            reauth(&mut owner);
             // A non-owner session is refused before body parsing or store access.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, body) = owner.send_raw("POST", &path, &[], b"not json");
             assert_eq!(status, 403);
@@ -14913,8 +14878,10 @@ mod tests {
                 json!({"error": "owner_required"})
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             // Anonymous and revoked sessions are rejected on the decision route.
             let mut anonymous = connect_tls(&server, cert_dir.path(), "localhost");
@@ -14926,11 +14893,10 @@ mod tests {
             );
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = true;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 1 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, _, _) = owner.send_raw(
                 "POST",
@@ -14940,11 +14906,10 @@ mod tests {
             );
             assert_eq!(status, 401);
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .revoked = false;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET revoked = 0 WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
 
             // Malformed, forged and invalid bodies keep the fixed invalid_body label.
@@ -15028,7 +14993,7 @@ mod tests {
                 ApprovalStatus::Pending
             ));
 
-            // Approve with the exact scope hash and fresh reauthentication.
+            // Approve with the exact scope hash.
             let (status, value, body) =
                 approval_decision(&mut owner, "project-a", &low, "approve", &low_hash);
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -15056,7 +15021,7 @@ mod tests {
             assert_eq!(status, 409);
             assert_eq!(value, json!({"error": "invalid_transition"}));
 
-            // High-assurance R3 approval succeeds with the fresh reauth proof.
+            // High-assurance R3 approval succeeds with the owner proof.
             let high_hash = scope_high.request_hash();
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &high, "approve", &high_hash);
@@ -15160,7 +15125,6 @@ mod tests {
                         && object.get("action") == Some(&json!("approval_deny")))
             );
             for reason in [
-                "fresh_reauth_required",
                 "owner_required",
                 "invalid_body",
                 "scope_mismatch",
@@ -15190,21 +15154,6 @@ mod tests {
                         && !detail.contains("loopback-fixture-key"))
             );
 
-            // Stale reauthentication is refused before body parsing or store access.
-            clock.advance(REAUTH_WINDOW_SECONDS + 1);
-            let (status, value, _) = approval_decision(
-                &mut owner,
-                "project-a",
-                &hash_id,
-                "approve",
-                &scope_hash.request_hash(),
-            );
-            assert_eq!(status, 403);
-            assert_eq!(value, json!({"error": "fresh_reauth_required"}));
-            assert!(matches!(
-                store.get(&hash_id).unwrap().status,
-                ApprovalStatus::Pending
-            ));
             server.shutdown();
         }
 
@@ -15234,7 +15183,6 @@ mod tests {
                 serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"error": "source_unavailable"})
             );
-            reauth(&mut owner);
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &approval, "approve", &hash);
             assert_eq!(status, 503);
@@ -15288,7 +15236,6 @@ mod tests {
             let (server3, cert_dir3, _) = start_tls(Arc::clone(&clock));
             let mut fixture = connect_tls(&server3, cert_dir3.path(), "localhost");
             fixture.enroll();
-            reauth(&mut fixture);
             let (status, _, body) =
                 fixture.send_raw("GET", "/api/v1/projects/project-a/approvals", &[], b"");
             assert_eq!(status, 404);
@@ -15362,7 +15309,6 @@ mod tests {
                 json!({"error": "source_unavailable"})
             );
             assert!(!String::from_utf8_lossy(&body).contains(CANARY));
-            reauth(&mut owner);
             // The decision fails closed before any store mutation.
             let (status, value, body) =
                 approval_decision(&mut owner, "project-a", &approval, "approve", &hash);
@@ -15383,45 +15329,6 @@ mod tests {
                 .collect();
             assert!(details.iter().all(|detail| !detail.contains(CANARY)));
             redacting_server.shutdown();
-        }
-
-        #[test]
-        fn product_api_approval_decision_maps_stale_store_reauth_proof() {
-            let server_clock = Arc::new(FixedClock::new(NOW));
-            let store_clock = Arc::new(FixedClock::new(NOW + REAUTH_WINDOW_SECONDS + 60));
-            let store = Arc::new(ApprovalStore::new(box_clock(&store_clock)));
-            let scope = approval_scope(
-                "project-a",
-                "task-high",
-                RiskTier::R3Sensitive,
-                json!({"report": "r.txt"}),
-            );
-            let high = store.submit(scope.clone(), None, true).unwrap();
-            let hash = scope.request_hash();
-            let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("product.sqlite");
-            let (server, cert_dir, _audit_dir) = start_product_approval_server(
-                Arc::clone(&server_clock),
-                &db_path,
-                &[],
-                vec!["project-a".into()],
-                false,
-                Arc::new(ApprovalStoreSource::new(Arc::clone(&store))),
-            );
-            let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
-            owner.enroll();
-            reauth(&mut owner);
-            // The server-side fresh reauthentication passes, but the store's own
-            // clock judges the proof stale for the high-assurance R3 approval.
-            let (status, value, _) =
-                approval_decision(&mut owner, "project-a", &high, "approve", &hash);
-            assert_eq!(status, 403);
-            assert_eq!(value, json!({"error": "fresh_reauth_required"}));
-            assert!(matches!(
-                store.get(&high).unwrap().status,
-                ApprovalStatus::Pending
-            ));
-            server.shutdown();
         }
 
         #[test]
@@ -15450,7 +15357,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &approval, "approve", &hash);
             assert_eq!(status, 503);
@@ -15506,7 +15412,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let zeros = "0".repeat(64);
             let (status, value, _) = approval_decision(
                 &mut owner,
@@ -15570,11 +15475,11 @@ mod tests {
                 clock_dyn,
                 audit,
                 redactor,
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 Arc::new(StorageProductData::new(product_db)),
                 Some(Arc::new(control)),
                 Some(Arc::new(ApprovalStoreSource::new(Arc::clone(&store)))),
+                None,
                 None,
             )
             .unwrap();
@@ -15644,7 +15549,6 @@ mod tests {
                 start_product_pin_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let request_body =
                 pin_request_body("task", "task-1", Some("provider-a"), Some("model-x"));
 
@@ -16099,7 +16003,6 @@ mod tests {
                 start_product_pin_server(Arc::clone(&clock), &db_path, &[]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             // Missing id, unknown id and pending request labels.
             let pin_body = pin_write_body(
@@ -16184,7 +16087,7 @@ mod tests {
             );
 
             // Expired label: seed an expiring approval, approve it, then move
-            // the fixed clock past expiry (still inside the reauth window).
+            // the fixed clock past expiry.
             let expired_scope = pin_change_approval_scope(
                 "project-a",
                 RouteScopeKind::Task,
@@ -16259,7 +16162,6 @@ mod tests {
                 ApprovalStatus::Expired { at } if at == NOW + 60
             ));
             clock.set(NOW);
-            reauth(&mut owner);
 
             // Not-one-time label.
             let not_one_time_scope = pin_change_approval_scope(
@@ -16779,10 +16681,12 @@ mod tests {
                 json!({"error": "invalid_body"})
             );
 
-            // Role, fresh-reauth, anonymous and foreign-project guards.
+            // Role, anonymous and foreign-project guards.
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Member;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'member' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
             let (status, value, _) = request_pin_approval(
                 &mut owner,
@@ -16792,21 +16696,11 @@ mod tests {
             assert_eq!(status, 403, "non-owner pin request: {value}");
             assert_eq!(value, json!({"error": "owner_required"}));
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions.get_mut(&owner.session_id).expect("session").role = Role::Owner;
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .reauthenticated_at = None;
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET role = 'owner' WHERE session_id = '{}'",
+                    owner.session_id
+                ));
             }
-            let (status, value, _) = request_pin_approval(
-                &mut owner,
-                "project-a",
-                &pin_request_body("task", "t", None, None),
-            );
-            assert_eq!(status, 403, "stale reauth pin request: {value}");
-            assert_eq!(value, json!({"error": "fresh_reauth_required"}));
-            reauth(&mut owner);
             let (status, value, _) =
                 request_pin_approval(&mut owner, "project-a", &json!({"action": "clear"}));
             assert_eq!(status, 400, "invalid body before project guard: {value}");
@@ -16919,11 +16813,11 @@ mod tests {
                 PRODUCT_PIN_APPROVAL_PENDING_LIMIT * 2
             );
             {
-                let mut sessions = server.shared.sessions.lock().expect("sessions lock");
-                sessions
-                    .get_mut(&owner.session_id)
-                    .expect("session")
-                    .allowed_projects = vec!["project-b".into()];
+                server.shared.sessions.execute_for_test(&format!(
+                    "UPDATE device_sessions SET allowed_projects = '{}' WHERE session_id = '{}'",
+                    json!(vec!["project-b"]),
+                    owner.session_id
+                ));
             }
             let (status, value, _) = request_pin_approval(
                 &mut owner,
@@ -16976,7 +16870,6 @@ mod tests {
                 start_product_control_server(Arc::clone(&clock), &db_path, &[]);
             let mut no_source = connect_tls(&no_source_server, no_source_cert.path(), "localhost");
             no_source.enroll();
-            reauth(&mut no_source);
             let (status, value, _) = request_pin_approval(
                 &mut no_source,
                 "project-a",
@@ -17036,7 +16929,6 @@ mod tests {
                 start_product_pin_server(Arc::clone(&clock), &canary_path, &[CANARY]);
             let mut canary_client = connect_tls(&canary_server, canary_cert.path(), "localhost");
             canary_client.enroll();
-            reauth(&mut canary_client);
             let (status, value, response) = request_pin_approval(
                 &mut canary_client,
                 "project-a",
@@ -17144,7 +17036,6 @@ mod tests {
             );
             let mut shape = connect_tls(&shape_server, shape_cert.path(), "localhost");
             shape.enroll();
-            reauth(&mut shape);
             let (status, value, response) = request_pin_approval(
                 &mut shape,
                 "project-a",
@@ -17264,7 +17155,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
 
             // Stale set approval: 409 emergency_stop_authority, row and
             // approval unchanged.
@@ -17482,11 +17372,11 @@ mod tests {
                 clock_dyn,
                 audit,
                 redactor,
-                OWNER_REAUTH.into(),
                 ENROLL_TOKEN.into(),
                 Arc::new(StorageProductData::new(product_db)),
                 Some(Arc::new(control)),
                 Some(Arc::new(ApprovalStoreSource::new(Arc::clone(&store)))),
+                None,
                 None,
             )
             .unwrap();
@@ -17529,7 +17419,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, value, _) =
                 approval_decision(&mut owner, "project-a", &id, "approve", &hash);
             assert_eq!(status, 503, "{value}");
@@ -17603,7 +17492,6 @@ mod tests {
                 start_product_pin_server(Arc::clone(&clock), &db_path, &["pending"]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, value, response) = request_pin_approval(
                 &mut owner,
                 "project-a",
@@ -17671,7 +17559,6 @@ mod tests {
                 .unwrap();
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, value, response) = request_pin_approval(
                 &mut owner,
                 "project-a",
@@ -17781,7 +17668,6 @@ mod tests {
             );
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, value, response) = request_pin_approval(
                 &mut owner,
                 "project-a",
@@ -17819,7 +17705,6 @@ mod tests {
                 start_product_pin_server(Arc::clone(&clock), &db_path, &["standard"]);
             let mut owner = connect_tls(&server, cert_dir.path(), "localhost");
             owner.enroll();
-            reauth(&mut owner);
             let (status, requested, _) = request_pin_approval(
                 &mut owner,
                 "project-a",

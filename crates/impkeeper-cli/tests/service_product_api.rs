@@ -28,7 +28,6 @@ const CANARY: &str = "WP04_PROJECT_B_REPORT_CANARY_671";
 const TOOL_TURN: &[u8] = include_bytes!("../../../fixtures/wp04/tool-turn.sse");
 const CITATION_TURN: &[u8] = include_bytes!("../../../fixtures/wp04/citation-turn.sse");
 const ENROLL_TOKEN: &str = "enroll-token-7f3c9a2e51";
-const OWNER_REAUTH: &str = "owner-reauth-2b8d4f6a90";
 const ORIGIN: &str = "http://localhost:5173";
 
 const READY_KEYS: [&str; 3] = ["contract_version", "kind", "address"];
@@ -286,13 +285,7 @@ fn serve_args(db: &Path, root: &Path, base_url: &str, approve_read: bool) -> Vec
     args
 }
 
-fn api_args(
-    addr: &str,
-    origin: &str,
-    audit_db: &Path,
-    token_file: &Path,
-    reauth_file: &Path,
-) -> Vec<String> {
+fn api_args(addr: &str, origin: &str, audit_db: &Path, token_file: &Path) -> Vec<String> {
     vec![
         "--api-addr".into(),
         addr.into(),
@@ -302,8 +295,6 @@ fn api_args(
         audit_db.display().to_string(),
         "--api-enrollment-token-file".into(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".into(),
-        reauth_file.display().to_string(),
     ]
 }
 
@@ -521,10 +512,6 @@ fn assert_absent(label: &str, text: &str) {
         !text.contains(ENROLL_TOKEN),
         "{label} leaked the enrollment token"
     );
-    assert!(
-        !text.contains(OWNER_REAUTH),
-        "{label} leaked the owner reauth secret"
-    );
 }
 
 fn assert_no_secrets_in_file_set(label: &str, base: &Path) {
@@ -533,10 +520,6 @@ fn assert_no_secrets_in_file_set(label: &str, base: &Path) {
         assert!(
             !file_contains(&path, ENROLL_TOKEN.as_bytes()),
             "{label} leaked the enrollment token into {path:?}"
-        );
-        assert!(
-            !file_contains(&path, OWNER_REAUTH.as_bytes()),
-            "{label} leaked the owner reauth secret into {path:?}"
         );
     }
 }
@@ -614,8 +597,6 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, format!("{ENROLL_TOKEN}\r\n")).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, format!("{OWNER_REAUTH}\n")).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     seed_project_b_canary(&db);
@@ -632,13 +613,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         "--stop-file".into(),
         stop_file.display().to_string(),
     ]);
-    args.extend(api_args(
-        "127.0.0.1:0",
-        ORIGIN,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-    ));
+    args.extend(api_args("127.0.0.1:0", ORIGIN, &audit_db, &token_file));
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_impkeeper"))
         .args(&args)
@@ -671,12 +646,12 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     stdout_lines.push(ready_line.clone());
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     assert_eq!(ready["kind"], "product_api_ready");
     let address: SocketAddr = ready["address"]
         .as_str()
@@ -714,11 +689,11 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_exact_keys(&list, &LIST_KEYS, "task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], PROJECT);
     assert_eq!(list["truncated"], false);
     // The read-only service exposes the contract-version-8 route-scope listing
-    // for the enrolled owner without fresh reauthentication.
+    // for the enrolled owner.
     let (status, scopes) = get_json(address, "/api/v1/projects/project-a/route-scope", &cookie);
     assert_eq!(status, 200, "route-scope listing: {scopes}");
     assert_exact_keys(
@@ -726,7 +701,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         &["contract_version", "project_id", "settings", "truncated"],
         "route-scope listing",
     );
-    assert_eq!(scopes["contract_version"], 17);
+    assert_eq!(scopes["contract_version"], 18);
     assert_eq!(scopes["project_id"], "project-a");
     assert_eq!(scopes["settings"], json!([]));
     assert_eq!(scopes["truncated"], false);
@@ -739,7 +714,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         &["contract_version", "project_id", "extensions", "truncated"],
         "extensions listing",
     );
-    assert_eq!(extensions["contract_version"], 17);
+    assert_eq!(extensions["contract_version"], 18);
     assert_eq!(extensions["project_id"], "project-a");
     assert_eq!(extensions["extensions"], json!([]));
     assert_eq!(extensions["truncated"], false);
@@ -764,7 +739,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     assert_eq!(status, 403, "read-only route-scope write: {body}");
     assert_eq!(body["error"], "route_not_allowed");
     // The read-only service exposes the contract-version-7 emergency-stop
-    // read/report route for the enrolled owner (no fresh reauth for reads).
+    // read/report route for the enrolled owner.
     let (status, report) = get_json(address, "/api/v1/emergency-stop", &cookie);
     assert_eq!(status, 200, "emergency-stop report: {report}");
     assert_exact_keys(
@@ -772,7 +747,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         &["contract_version", "emergency_stop", "report"],
         "emergency-stop report",
     );
-    assert_eq!(report["contract_version"], 17);
+    assert_eq!(report["contract_version"], 18);
     assert_eq!(report["emergency_stop"]["active"], false);
     assert_eq!(report["report"]["halted_tasks"], json!([]));
     assert_eq!(report["report"]["halted_triggers"], json!([]));
@@ -840,7 +815,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     let (status, detail) = get_json(address, "/api/v1/projects/project-a/tasks/task-1", &cookie);
     assert_eq!(status, 200, "task detail: {detail}");
     assert_exact_keys(&detail, &DETAIL_KEYS, "task detail");
-    assert_eq!(detail["contract_version"], 17);
+    assert_eq!(detail["contract_version"], 18);
     assert_exact_keys(&detail["task"], &TASK_KEYS, "task detail task");
     assert_absent("task detail body", &detail.to_string());
 
@@ -878,7 +853,7 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     let mut seqs = Vec::new();
     for frame in &frames {
         assert_exact_keys(frame, &FRAME_KEYS, "event frame");
-        assert_eq!(frame["contract_version"], 17);
+        assert_eq!(frame["contract_version"], 18);
         assert!(frame["cursor"].as_str().is_some_and(|c| !c.is_empty()));
         assert_exact_keys(&frame["event"], &EVENT_KEYS, "event envelope");
         assert!(frame["event"].get("thinking").is_none());
@@ -921,18 +896,13 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
     assert_eq!(completed_detail["task"]["step"], 3);
 
     // The service port exposes only the read-only product surface: write,
-    // admin, reauth, revocation and interactive routes are refused.
+    // admin, interactive and write routes are refused.
     let denied_routes = vec![
         (
             "/api/v1/projects/project-a/tasks/task-1/control",
             r#"{"action":"pause","expected_version":6}"#.to_string(),
         ),
-        (
-            "/api/v1/auth/reauth",
-            format!(r#"{{"password":"{OWNER_REAUTH}"}}"#),
-        ),
         ("/api/v1/admin/device-enrollments", "{}".to_string()),
-        ("/api/v1/auth/revoke-session", "{}".to_string()),
         (
             "/api/v1/projects/project-a/interactive/start",
             "{}".to_string(),
@@ -1023,10 +993,10 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
             break value;
         }
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
     };
     assert_exact_keys(&summary, &SUMMARY_KEYS, "summary line");
-    assert_eq!(summary["contract_version"], 34);
+    assert_eq!(summary["contract_version"], 35);
     assert_eq!(summary["stop_reason"], "stop_requested");
     assert_eq!(summary["completed"], 1);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1099,22 +1069,20 @@ fn cli_serve_exposes_product_api_reads_live_stream_and_shutdown() {
         )
         .expect("route denial audit rows");
     assert_eq!(
-        route_denials, 7,
+        route_denials, 5,
         "read-only route denials are audited (including the route-scope write)"
     );
 }
 
 fn valid_api_command(dir: &tempfile::TempDir, db: &Path, root: &Path, addr: &str) -> Vec<String> {
     let token_file = dir.path().join("valid.token");
-    let reauth_file = dir.path().join("valid.reauth");
     let audit_db = dir.path().join("audit.db");
     if !token_file.exists() {
         fs::write(&token_file, ENROLL_TOKEN).unwrap();
-        fs::write(&reauth_file, OWNER_REAUTH).unwrap();
     }
     let mut args = serve_args(db, root, "http://127.0.0.1:9", true);
     args.extend(["--task".into(), TASK.into(), "--goal".into(), GOAL.into()]);
-    args.extend(api_args(addr, ORIGIN, &audit_db, &token_file, &reauth_file));
+    args.extend(api_args(addr, ORIGIN, &audit_db, &token_file));
     args
 }
 
@@ -1151,14 +1119,6 @@ fn cli_serve_refuses_invalid_product_api_inputs_before_opening_the_database() {
     fs::write(&control_token, b"tok\nen-value-long-enough").unwrap();
     let oversized_token = dir.path().join("large.token");
     fs::write(&oversized_token, "a".repeat(513)).unwrap();
-    let empty_reauth = dir.path().join("empty.reauth");
-    fs::write(&empty_reauth, b"").unwrap();
-    let short_reauth = dir.path().join("short.reauth");
-    fs::write(&short_reauth, b"short").unwrap();
-    let control_reauth = dir.path().join("control.reauth");
-    fs::write(&control_reauth, b"owner\nsecret-value-long").unwrap();
-    let oversized_reauth = dir.path().join("large.reauth");
-    fs::write(&oversized_reauth, "a".repeat(513)).unwrap();
     let tls = write_tls_cert(&dir.path().join("tls-material"), false);
     let tls_dir = dir.path().join("tls-material");
     let cert_link = dir.path().join("cert-link.pem");
@@ -1168,10 +1128,6 @@ fn cli_serve_refuses_invalid_product_api_inputs_before_opening_the_database() {
 
     type ArgEdit = Box<dyn Fn(&mut Vec<String>)>;
     let cases: Vec<(&str, ArgEdit)> = vec![
-        (
-            "api_flags",
-            Box::new(|args| remove_flag(args, "--api-owner-reauth-file")),
-        ),
         (
             "api_flags",
             Box::new(|args| {
@@ -1326,40 +1282,6 @@ fn cli_serve_refuses_invalid_product_api_inputs_before_opening_the_database() {
             Box::new({
                 let path = oversized_token.display().to_string();
                 move |args| replace_flag_value(args, "--api-enrollment-token-file", &path)
-            }),
-        ),
-        (
-            "api_owner_reauth_file",
-            Box::new(|args| {
-                replace_flag_value(args, "--api-owner-reauth-file", "/nonexistent/reauth.file")
-            }),
-        ),
-        (
-            "api_owner_reauth_file",
-            Box::new({
-                let path = empty_reauth.display().to_string();
-                move |args| replace_flag_value(args, "--api-owner-reauth-file", &path)
-            }),
-        ),
-        (
-            "api_owner_reauth_file",
-            Box::new({
-                let path = short_reauth.display().to_string();
-                move |args| replace_flag_value(args, "--api-owner-reauth-file", &path)
-            }),
-        ),
-        (
-            "api_owner_reauth_file",
-            Box::new({
-                let path = control_reauth.display().to_string();
-                move |args| replace_flag_value(args, "--api-owner-reauth-file", &path)
-            }),
-        ),
-        (
-            "api_owner_reauth_file",
-            Box::new({
-                let path = oversized_reauth.display().to_string();
-                move |args| replace_flag_value(args, "--api-owner-reauth-file", &path)
             }),
         ),
         (
@@ -1936,14 +1858,6 @@ fn cli_serve_refuses_invalid_product_api_inputs_before_opening_the_database() {
             }),
         ),
         (
-            "api_flags",
-            Box::new(|args| {
-                remove_flag(args, "--api-addr");
-                remove_flag(args, "--api-owner-reauth-file");
-                args.extend(["--api-unix-socket".into(), "/tmp/impkeeper.sock".into()]);
-            }),
-        ),
-        (
             "api_unix_socket",
             Box::new(|args| {
                 remove_flag(args, "--api-addr");
@@ -2107,7 +2021,6 @@ fn spawn_api_serve(
     stop_file: &Path,
     audit_db: &Path,
     token_file: &Path,
-    reauth_file: &Path,
     base_url: &str,
     approve_read: bool,
     write: bool,
@@ -2119,13 +2032,7 @@ fn spawn_api_serve(
         "--stop-file".to_string(),
         stop_file.display().to_string(),
     ]);
-    args.extend(api_args(
-        "127.0.0.1:0",
-        ORIGIN,
-        audit_db,
-        token_file,
-        reauth_file,
-    ));
+    args.extend(api_args("127.0.0.1:0", ORIGIN, audit_db, token_file));
     if write {
         args.push("--api-write".into());
     }
@@ -2157,12 +2064,12 @@ fn spawn_api_serve(
         .expect("read product API ready line");
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     assert_eq!(ready["kind"], "product_api_ready");
     let address: SocketAddr = ready["address"]
         .as_str()
@@ -2179,7 +2086,7 @@ fn spawn_api_serve(
     let tick_value: Value = serde_json::from_str(&first_tick)
         .unwrap_or_else(|_| panic!("non-JSON first stdout line: {first_tick}"));
     assert_exact_keys(&tick_value, &TICK_KEYS, "first tick line");
-    assert_eq!(tick_value["contract_version"], 34);
+    assert_eq!(tick_value["contract_version"], 35);
     assert_eq!(tick_value["tick"], 1);
     assert_eq!(tick_value["kind"], "idle");
     stdout_lines.push(first_tick);
@@ -2202,16 +2109,16 @@ fn read_api_summary(lines: &mut Vec<String>, rx: &Receiver<String>) -> Value {
             serde_json::from_str(&line).unwrap_or_else(|_| panic!("non-JSON stdout line: {line}"));
         if value.get("stop_reason").is_some() {
             assert_exact_keys(&value, &SUMMARY_KEYS, "summary line");
-            assert_eq!(value["contract_version"], 34);
+            assert_eq!(value["contract_version"], 35);
             return value;
         }
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
     }
 }
 
 #[test]
-fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
+fn cli_serve_api_write_exposes_control_and_approval_surfaces_without_a_password() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("write-api.sqlite");
     let root = dir.path().join(PROJECT);
@@ -2219,8 +2126,6 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, format!("{ENROLL_TOKEN}\r\n")).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, format!("{OWNER_REAUTH}\n")).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -2234,7 +2139,6 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
@@ -2246,21 +2150,10 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     let (status, list) = get_json(address, "/api/v1/projects/project-a/tasks", &cookie);
     assert_eq!(status, 200, "task list: {list}");
     assert_exact_keys(&list, &LIST_KEYS, "task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["tasks"].as_array().map(Vec::len), Some(0));
 
-    // A write without fresh owner reauthentication is refused.
-    let (status, body) = post_with_session(
-        address,
-        "/api/v1/projects/project-a/tasks",
-        &cookie,
-        &csrf,
-        r#"{"task_id":"task-api"}"#,
-    );
-    assert_eq!(status, 403, "submit before reauth: {body}");
-    assert_eq!(body["error"], "fresh_reauth_required");
-
-    // The widened WP02 boundary is reachable but keeps its reauthentication gate.
+    // The boundary route issues one-time tokens without any password.
     let (status, body) = post_with_session(
         address,
         "/api/v1/admin/device-enrollments",
@@ -2268,30 +2161,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
         &csrf,
         "{}",
     );
-    assert_eq!(status, 403, "device enrollment before reauth: {body}");
-    assert_eq!(body["error"], "fresh reauthentication required");
-
-    // Owner reauthentication: wrong secret fails, the configured secret works.
-    let wrong_reauth = r#"{"password":"wrong-owner-secret-value"}"#;
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, wrong_reauth);
-    assert_eq!(status, 401, "wrong reauth secret: {body}");
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
-    assert_exact_keys(&body, &["reauthenticated"], "reauth response");
-    assert_eq!(body["reauthenticated"], true);
-
-    // After fresh reauthentication the boundary route issues one-time tokens.
-    let (status, body) = post_with_session(
-        address,
-        "/api/v1/admin/device-enrollments",
-        &cookie,
-        &csrf,
-        "{}",
-    );
-    assert_eq!(status, 200, "device enrollment after reauth: {body}");
+    assert_eq!(status, 200, "device enrollment: {body}");
     assert!(
         body["enrollment_token"]
             .as_str()
@@ -2307,7 +2177,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
         &["contract_version", "emergency_stop"],
         "emergency stop response",
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     let state = &body["emergency_stop"];
     assert_exact_keys(
         state,
@@ -2340,7 +2210,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
         &["contract_version", "emergency_stop"],
         "emergency stop release response",
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     let released = &body["emergency_stop"];
     assert_exact_keys(
         released,
@@ -2371,7 +2241,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     );
     assert_eq!(status, 201, "submit task: {body}");
     assert_exact_keys(&body, &["contract_version", "task"], "submit response");
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert!(
         !body.to_string().contains(submit_goal),
         "goal text must stay out of the submission response"
@@ -2405,11 +2275,11 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     assert_eq!(body["task"]["task_id"], "task-api");
     assert_eq!(body["task"]["version"], 3);
     assert_eq!(body["task"]["status"], "queued");
-    // A steering note carrying the owner reauthentication secret proves the
+    // A steering note carrying a configured service secret (the enrollment token) proves the
     // CLI redactor is wired into the control source: the stored note is
     // redacted and the secret never reaches the database bytes.
     let secret_note = format!(
-        r#"{{"expected_version":3,"from_step":0,"invalidated_steps":[],"invalidated_approvals":[],"note":"review {OWNER_REAUTH} citation"}}"#
+        r#"{{"expected_version":3,"from_step":0,"invalidated_steps":[],"invalidated_approvals":[],"note":"review {ENROLL_TOKEN} citation"}}"#
     );
     let (status, body) = post_with_session(
         address,
@@ -2460,7 +2330,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
         &["contract_version", "project_id", "approvals", "truncated"],
         "approval inbox",
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_eq!(body["project_id"], "project-a");
     assert_eq!(body["approvals"], json!([]));
     assert_eq!(body["truncated"], false);
@@ -2482,7 +2352,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     let (status, list) = get_json(address, "/api/v1/projects/project-a/tasks", &cookie);
     assert_eq!(status, 200, "task list after writes: {list}");
     assert_exact_keys(&list, &LIST_KEYS, "task list after writes");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(list["tasks"][0]["task_id"], "task-api");
     assert_eq!(list["tasks"][0]["status"], "cancelled");
@@ -2553,11 +2423,6 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
             .expect("denial audit rows")
     };
     assert_eq!(
-        denial_count("fresh_reauth_required"),
-        2,
-        "the submit and device-enrollment denials before reauth are audited"
-    );
-    assert_eq!(
         denial_count("invalid_body"),
         1,
         "the invalid steering body denial is audited"
@@ -2579,7 +2444,7 @@ fn cli_serve_api_write_exposes_reauth_control_and_approval_surfaces() {
     );
     let note_rows: i64 = audit
         .query_row(
-            "SELECT COUNT(*) FROM audit_log WHERE detail_json LIKE '%focus the report citation%' OR detail_json LIKE '%review owner-reauth%'",
+            "SELECT COUNT(*) FROM audit_log WHERE detail_json LIKE '%focus the report citation%' OR detail_json LIKE '%review enroll%'",
             [],
             |row| row.get(0),
         )
@@ -2600,8 +2465,6 @@ fn cli_serve_api_write_goal_less_task_stays_polling_and_is_cancellable_via_api()
     // unchanged.
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -2612,7 +2475,6 @@ fn cli_serve_api_write_goal_less_task_stays_polling_and_is_cancellable_via_api()
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
@@ -2620,10 +2482,6 @@ fn cli_serve_api_write_goal_less_task_stays_polling_and_is_cancellable_via_api()
     let address = srv.address;
     seed_goal_less_task(&db, "task-api");
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
     let (status, body) = post_with_session(
         address,
         "/api/v1/projects/project-a/tasks",
@@ -2643,7 +2501,7 @@ fn cli_serve_api_write_goal_less_task_stays_polling_and_is_cancellable_via_api()
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "busy" && value["reason"] == "goal_missing" {
             busy_tick = Some(value);
         }
@@ -2686,7 +2544,7 @@ fn cli_serve_api_write_goal_less_task_stays_polling_and_is_cancellable_via_api()
             break;
         }
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "idle" && value["task_id"].is_null() {
             idle_seen = true;
         }
@@ -2775,8 +2633,6 @@ fn cli_serve_api_write_pause_route_pauses_goal_less_task_at_safe_point_checkpoin
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -2787,7 +2643,6 @@ fn cli_serve_api_write_pause_route_pauses_goal_less_task_at_safe_point_checkpoin
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
@@ -2795,10 +2650,6 @@ fn cli_serve_api_write_pause_route_pauses_goal_less_task_at_safe_point_checkpoin
     let address = srv.address;
     seed_goal_less_task(&db, "task-pause");
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
 
     // Wait until the loop has seen the legacy goal-less task; it stays the queued head.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2847,7 +2698,7 @@ fn cli_serve_api_write_pause_route_pauses_goal_less_task_at_safe_point_checkpoin
     );
     assert_eq!(status, 200, "pause control: {body}");
     assert_exact_keys(&body, &["contract_version", "task"], "pause response");
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_eq!(body["task"]["status"], "paused");
     assert_eq!(body["task"]["step"], 2);
     assert_eq!(body["task"]["version"], 3);
@@ -2875,7 +2726,7 @@ fn cli_serve_api_write_pause_route_pauses_goal_less_task_at_safe_point_checkpoin
         if value.get("stop_reason").is_some() {
             break;
         }
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "idle" && value["task_id"].is_null() {
             idle_seen = true;
         }
@@ -2953,8 +2804,6 @@ fn cli_serve_api_write_route_scope_set_list_and_clear_roundtrip() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -2965,17 +2814,12 @@ fn cli_serve_api_write_route_scope_set_list_and_clear_roundtrip() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
     // Set a project-scope setting.
     let (status, body) = post_with_session(
         address,
@@ -2990,7 +2834,7 @@ fn cli_serve_api_write_route_scope_set_list_and_clear_roundtrip() {
         &["contract_version", "action", "setting"],
         "route-scope set response",
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_eq!(body["action"], "set");
     assert_exact_keys(
         &body["setting"],
@@ -3106,8 +2950,6 @@ fn cli_serve_exposes_quota_usage_route_on_read_only_and_write_instances() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, format!("{ENROLL_TOKEN}\r\n")).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, format!("{OWNER_REAUTH}\n")).expect("reauth file");
     let now = SystemClock.now_unix_seconds();
     {
         let mut random = DeterministicRandom::new(9);
@@ -3170,6 +3012,8 @@ fn cli_serve_exposes_quota_usage_route_on_read_only_and_write_instances() {
         );
     }
 
+    // The pairing made on the first instance stays valid on the second one.
+    let mut paired: Option<String> = None;
     for write in [false, true] {
         let audit_db = dir.path().join(format!("audit-{write}.db"));
         let stop_file = dir.path().join(format!("service-{write}.stop"));
@@ -3180,13 +3024,14 @@ fn cli_serve_exposes_quota_usage_route_on_read_only_and_write_instances() {
             &stop_file,
             &audit_db,
             &token_file,
-            &reauth_file,
             "http://127.0.0.1:9",
             false,
             write,
         );
         let address = srv.address;
-        let (cookie, _csrf) = enroll(address, ENROLL_TOKEN);
+        let cookie = paired
+            .get_or_insert_with(|| enroll(address, ENROLL_TOKEN).0)
+            .clone();
         let allowed_before = allowed_audit_count(&audit_db);
         let (status, body) = get_json(address, "/api/v1/projects/project-a/quota-usage", &cookie);
         assert_eq!(status, 200, "quota-usage (write={write}): {body}");
@@ -3195,7 +3040,7 @@ fn cli_serve_exposes_quota_usage_route_on_read_only_and_write_instances() {
             &["contract_version", "project_id", "snapshots", "truncated"],
             "quota-usage response",
         );
-        assert_eq!(body["contract_version"], 17);
+        assert_eq!(body["contract_version"], 18);
         assert_eq!(body["project_id"], "project-a");
         assert_eq!(body["truncated"], false);
         let snapshots = body["snapshots"].as_array().expect("snapshots");
@@ -3266,8 +3111,6 @@ fn cli_serve_api_write_route_scope_pin_approval_request_decide_and_consume_flow(
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -3278,17 +3121,12 @@ fn cli_serve_api_write_route_scope_pin_approval_request_decide_and_consume_flow(
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
 
     // Request a pending one-time pin-change approval.
     let request_body = json!({
@@ -3311,7 +3149,7 @@ fn cli_serve_api_write_route_scope_pin_approval_request_decide_and_consume_flow(
         &["contract_version", "approval"],
         "pin approval response",
     );
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     let approval = &body["approval"];
     assert_eq!(approval["status"], "pending");
     assert_eq!(approval["one_time"], true);
@@ -3328,7 +3166,7 @@ fn cli_serve_api_write_route_scope_pin_approval_request_decide_and_consume_flow(
     // The approval is visible in the existing inbox route.
     let (status, inbox) = get_json(address, "/api/v1/projects/project-a/approvals", &cookie);
     assert_eq!(status, 200, "approval inbox: {inbox}");
-    assert_eq!(inbox["contract_version"], 17);
+    assert_eq!(inbox["contract_version"], 18);
     let pending = inbox["approvals"].as_array().expect("pending approvals");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["approval_id"], approval_id);
@@ -3378,7 +3216,7 @@ fn cli_serve_api_write_route_scope_pin_approval_request_decide_and_consume_flow(
         &pinned_write.to_string(),
     );
     assert_eq!(status, 200, "pin write with approval: {body}");
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_eq!(body["action"], "set");
     assert_eq!(body["setting"]["scope"], "task");
     assert_eq!(body["setting"]["scope_ref"], "task-pin");
@@ -3508,8 +3346,6 @@ fn cli_serve_api_write_emergency_stop_report_lists_halted_tasks_for_the_owner() 
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -3520,7 +3356,6 @@ fn cli_serve_api_write_emergency_stop_report_lists_halted_tasks_for_the_owner() 
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
@@ -3532,10 +3367,6 @@ fn cli_serve_api_write_emergency_stop_report_lists_halted_tasks_for_the_owner() 
     // the emergency-stop report.
     seed_goal_less_task(&db, "task-halted");
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
     // Activate the persistent global emergency stop through the API.
     let (status, body) = post_with_session(address, "/api/v1/emergency-stop", &cookie, &csrf, "{}");
     assert_eq!(status, 200, "activate stop: {body}");
@@ -3549,7 +3380,7 @@ fn cli_serve_api_write_emergency_stop_report_lists_halted_tasks_for_the_owner() 
         &["contract_version", "emergency_stop", "report"],
         "emergency-stop report",
     );
-    assert_eq!(report["contract_version"], 17);
+    assert_eq!(report["contract_version"], 18);
     assert_eq!(report["emergency_stop"]["active"], true);
     let halted = report["report"]["halted_tasks"]
         .as_array()
@@ -3628,8 +3459,6 @@ fn cli_serve_api_write_goal_submission_executes_through_the_service_loop() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -3645,17 +3474,12 @@ fn cli_serve_api_write_goal_submission_executes_through_the_service_loop() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         true,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
 
     let submit_body = json!({"task_id": "task-goal", "goal": GOAL}).to_string();
     let (status, body) = post_with_session(
@@ -3667,7 +3491,7 @@ fn cli_serve_api_write_goal_submission_executes_through_the_service_loop() {
     );
     assert_eq!(status, 201, "submit task with goal: {body}");
     assert_exact_keys(&body, &["contract_version", "task"], "submit response");
-    assert_eq!(body["contract_version"], 17);
+    assert_eq!(body["contract_version"], 18);
     assert_exact_keys(&body["task"], &TASK_KEYS, "submit task");
     assert_eq!(body["task"]["task_id"], "task-goal");
     assert_eq!(body["task"]["status"], "queued");
@@ -3690,7 +3514,7 @@ fn cli_serve_api_write_goal_submission_executes_through_the_service_loop() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran" && value["task_id"] == "task-goal" {
             ran = Some(value);
         }
@@ -3702,7 +3526,7 @@ fn cli_serve_api_write_goal_submission_executes_through_the_service_loop() {
     let ran = ran.expect("ran tick");
     assert_eq!(ran["reason"], Value::Null);
     let runner = &ran["runner"];
-    assert_eq!(runner["contract_version"], 34);
+    assert_eq!(runner["contract_version"], 35);
     assert_eq!(runner["project_id"], PROJECT);
     assert_eq!(runner["task_id"], "task-goal");
     assert_eq!(runner["outcome"], "completed");
@@ -3844,8 +3668,6 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -3866,17 +3688,12 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
 
     let approval_keys: [&str; 16] = [
         "approval_id",
@@ -3905,7 +3722,7 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
             srv.stdout_lines.push(line.clone());
             let value: Value = serde_json::from_str(&line).expect("tick JSON");
             assert_exact_keys(&value, &TICK_KEYS, "tick line");
-            assert_eq!(value["contract_version"], 34);
+            assert_eq!(value["contract_version"], 35);
             if value["kind"] == "ran"
                 && value["task_id"] == task
                 && value["runner"]["outcome"] == expected_outcome
@@ -3939,7 +3756,7 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
         &["contract_version", "project_id", "approvals", "truncated"],
         "approval inbox",
     );
-    assert_eq!(inbox["contract_version"], 17);
+    assert_eq!(inbox["contract_version"], 18);
     assert_eq!(inbox["project_id"], "project-a");
     assert_eq!(inbox["truncated"], false);
     let approvals = inbox["approvals"].as_array().expect("approvals array");
@@ -3994,10 +3811,7 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
     assert_eq!(inbox["approvals"].as_array().map(Vec::len), Some(1));
     assert_eq!(inbox["approvals"][0]["status"], "pending");
 
-    // Freshly reauthenticated owner approval of the exact scope hash.
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "fresh owner reauth: {body}");
+    // Owner approval of the exact scope hash.
     let approve_body = format!(r#"{{"decision":"approve","expected_scope_hash":"{scope_hash}"}}"#);
     let (status, decided) = post_with_session(
         address,
@@ -4012,7 +3826,7 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
         &["contract_version", "approval"],
         "decision response",
     );
-    assert_eq!(decided["contract_version"], 17);
+    assert_eq!(decided["contract_version"], 18);
     assert_exact_keys(&decided["approval"], &approval_keys, "decided approval");
     assert_eq!(decided["approval"]["status"], "approved");
     assert!(decided["approval"]["decided_at"].as_i64().is_some());
@@ -4063,9 +3877,6 @@ fn cli_serve_api_write_shared_approval_source_decides_waiting_task() {
         .expect("deny hash")
         .to_string();
     assert_ne!(deny_id, approval_id);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth before deny: {body}");
     let deny_body = format!(r#"{{"decision":"deny","expected_scope_hash":"{deny_hash}"}}"#);
     let (status, decided) = post_with_session(
         address,
@@ -4200,18 +4011,10 @@ fn cli_serve_api_write_flag_alone_is_refused_as_api_flags() {
 
     let db = dir.path().join("write-flag-partial.sqlite");
     let token_file = dir.path().join("partial.token");
-    let reauth_file = dir.path().join("partial.reauth");
     let audit_db = dir.path().join("partial-audit.db");
     fs::write(&token_file, ENROLL_TOKEN).unwrap();
-    fs::write(&reauth_file, OWNER_REAUTH).unwrap();
     let mut args = serve_args(&db, &root, "http://127.0.0.1:9", false);
-    args.extend(api_args(
-        "127.0.0.1:0",
-        ORIGIN,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-    ));
+    args.extend(api_args("127.0.0.1:0", ORIGIN, &audit_db, &token_file));
     remove_flag(&mut args, "--api-enrollment-token-file");
     args.push("--api-write".into());
     let output = Command::new(env!("CARGO_BIN_EXE_impkeeper"))
@@ -4425,8 +4228,6 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let tls = write_tls_cert(&dir.path().join("tls"), false);
@@ -4448,7 +4249,6 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
         "https://localhost",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-tls-cert".into(),
@@ -4489,12 +4289,12 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
     stdout_lines.push(ready_line.clone());
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     assert_eq!(ready["kind"], "product_api_ready");
     let address: SocketAddr = ready["address"]
         .as_str()
@@ -4510,7 +4310,7 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
     let tick_value: Value = serde_json::from_str(&first_tick)
         .unwrap_or_else(|_| panic!("non-JSON first stdout line: {first_tick}"));
     assert_exact_keys(&tick_value, &TICK_KEYS, "first tick line");
-    assert_eq!(tick_value["contract_version"], 34);
+    assert_eq!(tick_value["contract_version"], 35);
     assert_eq!(tick_value["tick"], 1);
     assert_eq!(tick_value["kind"], "idle");
     stdout_lines.push(first_tick);
@@ -4542,7 +4342,7 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
     assert_eq!(
         api.enroll_set_cookie,
         vec![format!(
-            "impkeeper_session={}; HttpOnly; Secure; SameSite=Strict; Path=/",
+            "impkeeper_session={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000",
             api.cookie
         )],
         "enrollment must set exactly one secure session cookie"
@@ -4563,13 +4363,10 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
     );
     let list: Value = serde_json::from_str(&body).expect("task list JSON");
     assert_exact_keys(&list, &LIST_KEYS, "task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], PROJECT);
     assert_eq!(list["tasks"].as_array().map(Vec::len), Some(0));
 
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) = api.request("POST", "/api/v1/auth/reauth", &[], &reauth_body);
-    assert_eq!(status, 200, "owner reauth over TLS: {body}");
     let (status, body) = api.request(
         "POST",
         "/api/v1/projects/project-a/tasks",
@@ -4675,7 +4472,7 @@ fn cli_serve_api_lan_tls_enrolls_streams_revokes_and_refuses_plaintext_and_anony
         .expect("SSE data frame");
     let frame: Value = serde_json::from_str(frame_line).expect("SSE frame JSON");
     assert_exact_keys(&frame, &FRAME_KEYS, "SSE frame");
-    assert_eq!(frame["contract_version"], 17);
+    assert_eq!(frame["contract_version"], 18);
     assert_eq!(frame["event"]["type"], "task_created");
     assert_absent("tls stream", &stream_text);
 
@@ -4761,8 +4558,6 @@ fn cli_serve_api_refuses_expired_tls_certificate_before_any_write() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let tls = write_tls_cert(&dir.path().join("expired-tls"), true);
 
@@ -4773,7 +4568,6 @@ fn cli_serve_api_refuses_expired_tls_certificate_before_any_write() {
         "https://localhost",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-tls-cert".into(),
@@ -4819,8 +4613,6 @@ fn cli_serve_api_refuses_mismatched_tls_certificate_and_key_before_any_write() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let tls = write_tls_cert(&dir.path().join("pair-a"), false);
     let other = write_tls_cert(&dir.path().join("pair-b"), false);
@@ -4832,7 +4624,6 @@ fn cli_serve_api_refuses_mismatched_tls_certificate_and_key_before_any_write() {
         "https://localhost",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-tls-cert".into(),
@@ -4878,8 +4669,6 @@ fn cli_serve_api_refuses_malformed_tls_certificate_before_any_write() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let tls = write_tls_cert(&dir.path().join("pair"), false);
     let malformed = dir.path().join("malformed-cert.pem");
@@ -4892,7 +4681,6 @@ fn cli_serve_api_refuses_malformed_tls_certificate_before_any_write() {
         "https://localhost",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-tls-cert".into(),
@@ -4938,8 +4726,6 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let tls = write_tls_cert(&dir.path().join("tls"), false);
@@ -4957,7 +4743,6 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
         "https://localhost",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-tls-cert".into(),
@@ -4997,12 +4782,12 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
     stdout_lines.push(ready_line.clone());
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     let address: SocketAddr = ready["address"]
         .as_str()
         .expect("bound address")
@@ -5013,7 +4798,8 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
     assert_eq!(api.enroll(ENROLL_TOKEN), 200, "enrollment over TLS");
     assert_eq!(api.enroll_set_cookie.len(), 1);
     assert!(
-        api.enroll_set_cookie[0].contains("; HttpOnly; Secure; SameSite=Strict; Path=/"),
+        api.enroll_set_cookie[0]
+            .contains("; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000"),
         "read-only enrollment cookie must be secure: {:?}",
         api.enroll_set_cookie
     );
@@ -5027,22 +4813,9 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
     );
     let list: Value = serde_json::from_str(&body).expect("task list JSON");
     assert_exact_keys(&list, &LIST_KEYS, "read-only task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], PROJECT);
 
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) = api.request("POST", "/api/v1/auth/reauth", &[], &reauth_body);
-    assert_eq!(status, 403, "read-only TLS reauth must be refused: {body}");
-    assert!(
-        body.contains("route_not_allowed"),
-        "read-only reauth must answer route_not_allowed: {body}"
-    );
-    let revoke_body = format!(r#"{{"session_id":"{}"}}"#, api.session_id);
-    let (status, body) = api.request("POST", "/api/v1/auth/revoke-session", &[], &revoke_body);
-    assert_eq!(
-        status, 403,
-        "read-only TLS session revocation must be refused: {body}"
-    );
     let (status, body) = api.request(
         "POST",
         "/api/v1/projects/project-a/tasks",
@@ -5054,6 +4827,13 @@ fn cli_serve_api_lan_tls_read_only_mode_serves_reads_and_refuses_write_routes() 
         "read-only TLS task submission must be refused: {body}"
     );
     assert!(body.contains("route_not_allowed"));
+
+    // Unpairing only removes access, so a read-only service serves it too.
+    let revoke_body = format!(r#"{{"session_id":"{}"}}"#, api.session_id);
+    let (status, body) = api.request("POST", "/api/v1/auth/revoke-session", &[], &revoke_body);
+    assert_eq!(status, 200, "read-only TLS session revocation: {body}");
+    let (status, _) = api.request("GET", "/api/v1/projects/project-a/tasks", &[], "");
+    assert_eq!(status, 401, "a revoked device is refused");
 
     fs::write(&stop_file, b"stop").expect("stop file");
     let summary = read_api_summary(&mut stdout_lines, &rx);
@@ -5082,8 +4862,6 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -5097,7 +4875,6 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         FixtureResponse::sse(TOOL_TURN.to_vec()),
     ]);
     let base_url = server.base_url();
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
     let approval_keys: [&str; 16] = [
         "approval_id",
         "project_id",
@@ -5152,16 +4929,12 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
     let submit_body = json!({"task_id": "task-restart", "goal": GOAL}).to_string();
     let (status, body) = post_with_session(
         address,
@@ -5179,7 +4952,7 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran" && value["runner"]["outcome"] == "waiting" {
             break value;
         }
@@ -5231,16 +5004,12 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
-    let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth after restart: {body}");
+    // The pairing made before the restart is still valid; no new token.
     let (status, inbox) = get_json(address, "/api/v1/projects/project-a/approvals", &cookie);
     assert_eq!(status, 200, "inbox after restart: {inbox}");
     let pending = inbox["approvals"].as_array().expect("pending list");
@@ -5268,9 +5037,6 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
     assert_eq!(status, 200);
     assert_eq!(inbox["approvals"][0]["status"], "pending");
 
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "reauth before restart decision: {body}");
     let approve_body = format!(r#"{{"decision":"approve","expected_scope_hash":"{scope_hash}"}}"#);
     let decision_path = format!("/api/v1/projects/project-a/approvals/{approval_id}/decision");
     let (status, decided) =
@@ -5295,7 +5061,7 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran"
             && value["task_id"] == "task-restart"
             && value["runner"]["outcome"] == "completed"
@@ -5339,7 +5105,7 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran"
             && value["task_id"] == "task-deny"
             && value["runner"]["outcome"] == "waiting"
@@ -5370,16 +5136,12 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
-    let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth third process: {body}");
+    // The pairing made before the restart is still valid; no new token.
     let (status, inbox) = get_json(address, "/api/v1/projects/project-a/approvals", &cookie);
     assert_eq!(status, 200, "deny inbox after restart: {inbox}");
     let pending = inbox["approvals"].as_array().expect("pending list");
@@ -5424,7 +5186,7 @@ fn cli_serve_api_write_approval_persistence_survives_restart() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran"
             && value["task_id"] == "task-deny"
             && value["runner"]["outcome"] == "failed"
@@ -5557,8 +5319,6 @@ fn cli_serve_api_write_pending_approval_survives_forced_kill() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let server = FixtureServer::start(vec![
@@ -5595,17 +5355,12 @@ fn cli_serve_api_write_pending_approval_survives_forced_kill() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth before submit: {body}");
     let submit_body = json!({"task_id": "task-kill", "goal": GOAL}).to_string();
     let (status, body) = post_with_session(
         address,
@@ -5623,7 +5378,7 @@ fn cli_serve_api_write_pending_approval_survives_forced_kill() {
         srv.stdout_lines.push(line.clone());
         let value: Value = serde_json::from_str(&line).expect("tick JSON");
         assert_exact_keys(&value, &TICK_KEYS, "tick line");
-        assert_eq!(value["contract_version"], 34);
+        assert_eq!(value["contract_version"], 35);
         if value["kind"] == "ran" && value["runner"]["outcome"] == "waiting" {
             break value;
         }
@@ -5674,13 +5429,12 @@ fn cli_serve_api_write_pending_approval_survives_forced_kill() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &base_url,
         false,
         true,
     );
     let address = srv.address;
-    let (cookie, _csrf) = enroll(address, ENROLL_TOKEN);
+    // The pairing made before the restart is still valid; no new token.
     let (status, inbox) = get_json(address, "/api/v1/projects/project-a/approvals", &cookie);
     assert_eq!(status, 200, "inbox after kill/restart: {inbox}");
     let pending = inbox["approvals"].as_array().expect("pending list");
@@ -5723,8 +5477,6 @@ fn cli_serve_api_write_pin_change_approval_survives_restart() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let approval_keys: [&str; 16] = [
@@ -5794,17 +5546,12 @@ fn cli_serve_api_write_pin_change_approval_survives_restart() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
     );
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth: {body}");
     let (status, body) = post_with_session(
         address,
         "/api/v1/projects/project-a/route-scope/pin-approval",
@@ -5833,16 +5580,12 @@ fn cli_serve_api_write_pin_change_approval_survives_restart() {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         "http://127.0.0.1:9",
         false,
         true,
     );
     let address = srv.address;
-    let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
-    let (status, body) =
-        post_with_session(address, "/api/v1/auth/reauth", &cookie, &csrf, &reauth_body);
-    assert_eq!(status, 200, "owner reauth after restart: {body}");
+    // The pairing made before the restart is still valid; no new token.
     let (status, inbox) = get_json(address, "/api/v1/projects/project-a/approvals", &cookie);
     assert_eq!(status, 200, "inbox after restart: {inbox}");
     let pending = inbox["approvals"].as_array().expect("pending list");
@@ -5917,8 +5660,6 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let socket_path = dir.path().join("api.sock");
@@ -5942,8 +5683,6 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
         audit_db.display().to_string(),
         "--api-enrollment-token-file".into(),
         token_file.display().to_string(),
-        "--api-owner-reauth-file".into(),
-        reauth_file.display().to_string(),
         "--api-unix-socket".into(),
         socket_text.clone(),
     ]);
@@ -5979,12 +5718,12 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
     stdout_lines.push(ready_line.clone());
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     assert_eq!(ready["kind"], "product_api_ready");
     assert_eq!(
         ready["address"], socket_text,
@@ -5995,7 +5734,7 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
         .expect("read first tick line");
     let tick_value: Value = serde_json::from_str(&first_tick).expect("tick JSON");
     assert_exact_keys(&tick_value, &TICK_KEYS, "first tick line");
-    assert_eq!(tick_value["contract_version"], 34);
+    assert_eq!(tick_value["contract_version"], 35);
     assert_eq!(tick_value["tick"], 1);
     assert_eq!(tick_value["kind"], "idle");
     stdout_lines.push(first_tick);
@@ -6035,10 +5774,10 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
         .as_str()
         .expect("cookie")
         .to_string();
-    let csrf = enrolled["csrf_token"].as_str().expect("csrf").to_string();
+
     assert!(
         head.contains(&format!(
-            "Set-Cookie: impkeeper_session={cookie}; HttpOnly; SameSite=Strict; Path=/"
+            "Set-Cookie: impkeeper_session={cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000"
         )),
         "socket enrollment must set the plain session cookie: {head}"
     );
@@ -6056,24 +5795,9 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
     assert_eq!(status, 200, "unix socket task list: {body}");
     let list: Value = serde_json::from_str(&body).expect("task list JSON");
     assert_exact_keys(&list, &LIST_KEYS, "unix socket task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], PROJECT);
     assert_eq!(list["tasks"].as_array().map(Vec::len), Some(0));
-
-    let reauth_body = format!("{{\"password\":\"{OWNER_REAUTH}\"}}");
-    let reauth_request = format!(
-        "POST /api/v1/auth/reauth HTTP/1.1\r\nHost: localhost\r\nOrigin: {ORIGIN}\r\nCookie: impkeeper_session={cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reauth_body}",
-        reauth_body.len()
-    );
-    let (status, _, body) = raw_unix_http(&socket_path, &reauth_request);
-    assert_eq!(
-        status, 403,
-        "read-only unix socket reauth must be refused: {body}"
-    );
-    assert!(
-        body.contains("route_not_allowed"),
-        "read-only reauth must answer route_not_allowed: {body}"
-    );
 
     fs::write(&stop_file, b"stop").expect("stop file");
     let summary = read_api_summary(&mut stdout_lines, &rx);
@@ -6102,8 +5826,6 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -6119,7 +5841,6 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
         "https://app.example.test",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-reverse-proxy".into(),
@@ -6160,12 +5881,12 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
     stdout_lines.push(ready_line.clone());
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
     assert_exact_keys(&ready, &READY_KEYS, "ready line");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     let address: SocketAddr = ready["address"]
         .as_str()
         .expect("bound address")
@@ -6177,7 +5898,7 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
         .expect("read first tick line");
     let tick_value: Value = serde_json::from_str(&first_tick).expect("tick JSON");
     assert_exact_keys(&tick_value, &TICK_KEYS, "first tick line");
-    assert_eq!(tick_value["contract_version"], 34);
+    assert_eq!(tick_value["contract_version"], 35);
     assert_eq!(tick_value["kind"], "idle");
     stdout_lines.push(first_tick);
 
@@ -6200,10 +5921,10 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
         .as_str()
         .expect("cookie")
         .to_string();
-    let csrf = enrolled["csrf_token"].as_str().expect("csrf").to_string();
+
     assert!(
         head.contains(&format!(
-            "Set-Cookie: impkeeper_session={cookie}; HttpOnly; Secure; SameSite=Strict; Path=/"
+            "Set-Cookie: impkeeper_session={cookie}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=34560000"
         )),
         "reverse-proxy enrollment must set the secure session cookie: {head}"
     );
@@ -6215,7 +5936,7 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
     assert_eq!(status, 200, "reverse-proxy task list: {body}");
     let list: Value = serde_json::from_str(&body).expect("task list JSON");
     assert_exact_keys(&list, &LIST_KEYS, "reverse-proxy task list");
-    assert_eq!(list["contract_version"], 17);
+    assert_eq!(list["contract_version"], 18);
     assert_eq!(list["project_id"], PROJECT);
     assert_eq!(list["tasks"].as_array().map(Vec::len), Some(0));
 
@@ -6232,18 +5953,6 @@ fn cli_serve_api_reverse_proxy_mode_enrolls_and_enforces_host_allowlist() {
         !body.contains("\"tasks\""),
         "disallowed Host must not receive task data: {body}"
     );
-
-    let reauth_body = format!("{{\"password\":\"{OWNER_REAUTH}\"}}");
-    let reauth_request = format!(
-        "POST /api/v1/auth/reauth HTTP/1.1\r\nHost: app.example.test\r\nX-Forwarded-Proto: https\r\nOrigin: https://app.example.test\r\nCookie: impkeeper_session={cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reauth_body}",
-        reauth_body.len()
-    );
-    let (status, _, body) = raw_http(address, &reauth_request);
-    assert_eq!(
-        status, 403,
-        "read-only reverse-proxy reauth must be refused: {body}"
-    );
-    assert!(body.contains("route_not_allowed"));
 
     fs::write(&stop_file, b"stop").expect("stop file");
     let summary = read_api_summary(&mut stdout_lines, &rx);
@@ -6282,8 +5991,6 @@ fn cli_serve_api_reverse_proxy_refuses_enrollment_from_untrusted_peer_and_grants
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
@@ -6299,7 +6006,6 @@ fn cli_serve_api_reverse_proxy_refuses_enrollment_from_untrusted_peer_and_grants
         "https://app.example.test",
         &audit_db,
         &token_file,
-        &reauth_file,
     ));
     args.extend([
         "--api-reverse-proxy".into(),
@@ -6333,7 +6039,7 @@ fn cli_serve_api_reverse_proxy_refuses_enrollment_from_untrusted_peer_and_grants
         .expect("read product API ready line");
     stdout_lines.push(ready_line.clone());
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
-    assert_eq!(ready["contract_version"], 34);
+    assert_eq!(ready["contract_version"], 35);
     let address: SocketAddr = ready["address"]
         .as_str()
         .expect("bound address")
@@ -6439,7 +6145,6 @@ fn spawn_store_serve(
     stop_file: &Path,
     audit_db: &Path,
     token_file: &Path,
-    reauth_file: &Path,
     store: Option<&Path>,
     write: bool,
 ) -> StoreServe {
@@ -6450,13 +6155,7 @@ fn spawn_store_serve(
         "--stop-file".to_string(),
         stop_file.display().to_string(),
     ]);
-    args.extend(api_args(
-        "127.0.0.1:0",
-        ORIGIN,
-        audit_db,
-        token_file,
-        reauth_file,
-    ));
+    args.extend(api_args("127.0.0.1:0", ORIGIN, audit_db, token_file));
     if write {
         args.push("--api-write".into());
     }
@@ -6495,7 +6194,7 @@ fn spawn_store_serve(
         .expect("read store serve ready line");
     assert!(
         ready_line
-            .starts_with("{\"contract_version\":34,\"kind\":\"product_api_ready\",\"address\":\""),
+            .starts_with("{\"contract_version\":35,\"kind\":\"product_api_ready\",\"address\":\""),
         "ready line shape and key order: {ready_line}"
     );
     let ready: Value = serde_json::from_str(&ready_line).expect("ready JSON");
@@ -6576,8 +6275,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let store = dir.path().join("enroll-store.sqlite");
@@ -6589,7 +6286,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         Some(&store),
         true,
     );
@@ -6630,7 +6326,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         Some(&store),
         true,
     );
@@ -6663,25 +6358,7 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
     assert_eq!(status, 400, "status query: {body}");
     assert_eq!(body["error"], "invalid_query");
 
-    // Reissue requires fresh owner reauthentication and an empty object body.
-    let (status, body) = post_with_session(
-        server.address,
-        "/api/v1/admin/device-enrollments/reissue",
-        &cookie,
-        &csrf,
-        "{}",
-    );
-    assert_eq!(status, 403, "reissue before reauth: {body}");
-    assert_eq!(body["error"], "fresh reauthentication required");
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) = post_with_session(
-        server.address,
-        "/api/v1/auth/reauth",
-        &cookie,
-        &csrf,
-        &reauth_body,
-    );
-    assert_eq!(status, 200, "reauth: {body}");
+    // Reissue requires an empty object body.
     let (status, body) = post_with_session(
         server.address,
         "/api/v1/admin/device-enrollments/reissue",
@@ -6763,7 +6440,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
         fresh_token,
         issued_token.as_str(),
         reissued_token.as_str(),
-        OWNER_REAUTH,
     ] {
         assert!(!stdout.contains(secret), "secret leaked to stdout");
         assert!(!stderr.contains(secret), "secret leaked to stderr");
@@ -6787,7 +6463,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
             fresh_token,
             issued_token.as_str(),
             reissued_token.as_str(),
-            OWNER_REAUTH,
         ] {
             assert!(
                 !file_contains(path, secret.as_bytes()),
@@ -6841,7 +6516,6 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         Some(&store),
         true,
     );
@@ -6869,13 +6543,7 @@ fn cli_serve_api_write_enrollment_token_store_persists_consumption_and_reissues(
     .expect("drifted schema");
     drop(conn);
     let mut args = serve_args(&db, &root, "http://127.0.0.1:9", false);
-    args.extend(api_args(
-        "127.0.0.1:0",
-        ORIGIN,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-    ));
+    args.extend(api_args("127.0.0.1:0", ORIGIN, &audit_db, &token_file));
     args.extend([
         "--api-enrollment-token-store".into(),
         drifted.display().to_string(),
@@ -6906,36 +6574,16 @@ fn cli_serve_api_admin_token_routes_keep_in_memory_behavior_and_guards() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
 
     // Write-enabled instance without a durable store: status is unavailable,
     // reissue rotates the in-memory token.
-    let server = spawn_store_serve(
-        &db,
-        &root,
-        &stop_file,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-        None,
-        true,
-    );
+    let server = spawn_store_serve(&db, &root, &stop_file, &audit_db, &token_file, None, true);
     let (cookie, csrf) = enroll(server.address, ENROLL_TOKEN);
     let (status, body) = get_json(server.address, "/api/v1/admin/device-enrollments", &cookie);
     assert_eq!(status, 503, "status without store: {body}");
     assert_eq!(body["error"], "source_unavailable");
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    let (status, body) = post_with_session(
-        server.address,
-        "/api/v1/auth/reauth",
-        &cookie,
-        &csrf,
-        &reauth_body,
-    );
-    assert_eq!(status, 200, "reauth: {body}");
     let (status, reissued) = post_with_session(
         server.address,
         "/api/v1/admin/device-enrollments/reissue",
@@ -6958,16 +6606,7 @@ fn cli_serve_api_admin_token_routes_keep_in_memory_behavior_and_guards() {
     // Read-only instance: the admin routes stay behind route_not_allowed.
     let fresh_token = "enroll-token-abcdef1234567890";
     fs::write(&token_file, fresh_token).expect("fresh token file");
-    let server = spawn_store_serve(
-        &db,
-        &root,
-        &stop_file,
-        &audit_db,
-        &token_file,
-        &reauth_file,
-        None,
-        false,
-    );
+    let server = spawn_store_serve(&db, &root, &stop_file, &audit_db, &token_file, None, false);
     let (cookie, csrf) = enroll(server.address, fresh_token);
     let (status, body) = get_json(server.address, "/api/v1/admin/device-enrollments", &cookie);
     assert_eq!(status, 403, "read-only status: {body}");
@@ -7088,8 +6727,6 @@ fn pause_in_flight(gated: usize) {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let audit_db = dir.path().join("audit.db");
     let stop_file = dir.path().join("service.stop");
     let provider = GatedProvider::start_gating(gated);
@@ -7100,7 +6737,6 @@ fn pause_in_flight(gated: usize) {
         &stop_file,
         &audit_db,
         &token_file,
-        &reauth_file,
         &provider.base_url(),
         true,
         true,
@@ -7108,8 +6744,6 @@ fn pause_in_flight(gated: usize) {
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
     let post = |path: &str, body: &str| post_with_session(address, path, &cookie, &csrf, body);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    assert_eq!(post("/api/v1/auth/reauth", &reauth_body).0, 200);
     let submit = json!({"task_id": TASK, "goal": GOAL}).to_string();
     assert_eq!(post("/api/v1/projects/project-a/tasks", &submit).0, 201);
 
@@ -7207,8 +6841,6 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let stop_file = dir.path().join("service.stop");
     let provider = GatedProvider::start_gating(gated);
     let mut srv = spawn_api_serve(
@@ -7218,7 +6850,6 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
         &stop_file,
         &dir.path().join("audit.db"),
         &token_file,
-        &reauth_file,
         &provider.base_url(),
         true,
         true,
@@ -7226,8 +6857,6 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
     let post = |path: &str, body: &str| post_with_session(address, path, &cookie, &csrf, body);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    assert_eq!(post("/api/v1/auth/reauth", &reauth_body).0, 200);
     let submit = json!({"task_id": TASK, "goal": GOAL}).to_string();
     assert_eq!(post("/api/v1/projects/project-a/tasks", &submit).0, 201);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -7299,8 +6928,6 @@ fn cli_serve_pause_of_a_resumed_continuation_keeps_the_service_running() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let stop_file = dir.path().join("service.stop");
     let provider = GatedProvider::start_gating(1);
     let mut srv = spawn_api_serve(
@@ -7310,7 +6937,6 @@ fn cli_serve_pause_of_a_resumed_continuation_keeps_the_service_running() {
         &stop_file,
         &dir.path().join("audit.db"),
         &token_file,
-        &reauth_file,
         &provider.base_url(),
         true,
         true,
@@ -7318,8 +6944,6 @@ fn cli_serve_pause_of_a_resumed_continuation_keeps_the_service_running() {
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
     let post = |path: &str, body: &str| post_with_session(address, path, &cookie, &csrf, body);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    assert_eq!(post("/api/v1/auth/reauth", &reauth_body).0, 200);
     let submit = json!({"task_id": TASK, "goal": GOAL}).to_string();
     assert_eq!(post("/api/v1/projects/project-a/tasks", &submit).0, 201);
     let control = |action: &str| {
@@ -7389,8 +7013,6 @@ fn cli_serve_refused_quota_wake_keeps_the_product_api_answering() {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let stop_file = dir.path().join("service.stop");
     let server = FixtureServer::start(Vec::new());
     let mut srv = spawn_api_serve(
@@ -7400,7 +7022,6 @@ fn cli_serve_refused_quota_wake_keeps_the_product_api_answering() {
         &stop_file,
         &dir.path().join("audit.db"),
         &token_file,
-        &reauth_file,
         &server.base_url(),
         true,
         false,
@@ -7606,8 +7227,6 @@ fn control_cancels_provider_call(slow: usize, control: &str) {
     copy_fixture_project("project-a", &root);
     let token_file = dir.path().join("enroll.token");
     fs::write(&token_file, ENROLL_TOKEN).expect("token file");
-    let reauth_file = dir.path().join("owner.reauth");
-    fs::write(&reauth_file, OWNER_REAUTH).expect("reauth file");
     let stop_file = dir.path().join("service.stop");
     let provider = SlowProvider::start(slow);
     let mut srv = spawn_api_serve(
@@ -7617,7 +7236,6 @@ fn control_cancels_provider_call(slow: usize, control: &str) {
         &stop_file,
         &dir.path().join("audit.db"),
         &token_file,
-        &reauth_file,
         &format!("http://127.0.0.1:{}", provider.addr.port()),
         true,
         true,
@@ -7625,8 +7243,6 @@ fn control_cancels_provider_call(slow: usize, control: &str) {
     let address = srv.address;
     let (cookie, csrf) = enroll(address, ENROLL_TOKEN);
     let post = |path: &str, body: &str| post_with_session(address, path, &cookie, &csrf, body);
-    let reauth_body = format!(r#"{{"password":"{OWNER_REAUTH}"}}"#);
-    assert_eq!(post("/api/v1/auth/reauth", &reauth_body).0, 200);
     let submit = json!({"task_id": TASK, "goal": GOAL}).to_string();
     assert_eq!(post("/api/v1/projects/project-a/tasks", &submit).0, 201);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -7773,4 +7389,111 @@ fn cli_serve_emergency_stop_cancels_the_tool_turn() {
 #[test]
 fn cli_serve_emergency_stop_cancels_the_continuation_call() {
     control_cancels_provider_call(1, "emergency");
+}
+
+/// Real processes over the durable session store: pairing survives a restart,
+/// other sites get no CSRF token, the operator CLI revokes a running device,
+/// an idle session ends, and only hashes reach the file.
+#[test]
+fn cli_serve_paired_device_survives_restart_until_revoked_or_idle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("paired.sqlite");
+    let root = dir.path().join(PROJECT);
+    fs::create_dir_all(&root).expect("root");
+    copy_fixture_project("project-a", &root);
+    let token_file = dir.path().join("enroll.token");
+    fs::write(&token_file, ENROLL_TOKEN).expect("token file");
+    let audit_db = dir.path().join("audit.db");
+    let stop_file = dir.path().join("service.stop");
+    let session_store = dir.path().join("paired.sqlite.sessions");
+    let spawn = || {
+        spawn_api_serve(
+            &db,
+            &root,
+            20,
+            &stop_file,
+            &audit_db,
+            &token_file,
+            "http://127.0.0.1:9",
+            false,
+            true,
+        )
+    };
+    let stop = |mut srv: ApiServe| {
+        fs::write(&stop_file, b"stop").expect("stop file");
+        assert!(srv.child.wait().success());
+        fs::remove_file(&stop_file).expect("remove stop file");
+    };
+    let recover = |address: SocketAddr, cookie: &str, site: &str| {
+        let (status, _, body) = raw_http(
+            address,
+            &format!(
+                "GET /api/v1/auth/session HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: {site}\r\nCookie: impkeeper_session={cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        (status, body)
+    };
+    let devices = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_impkeeper"))
+            .arg("enrollment")
+            .args(args)
+            .arg("--session-store")
+            .arg(&session_store)
+            .output()
+            .expect("enrollment command");
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).expect("utf8")
+    };
+
+    let srv = spawn();
+    let (first, csrf) = enroll(srv.address, ENROLL_TOKEN);
+    stop(srv);
+
+    let srv = spawn();
+    let (status, body) = recover(srv.address, &first, "same-origin");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["csrf_token"],
+        csrf
+    );
+    for site in ["cross-site", "same-site", "none"] {
+        let (status, body) = recover(srv.address, &first, site);
+        assert_eq!(status, 403, "{site}");
+        assert!(!body.contains(&csrf), "{site}");
+    }
+    // Revoked by the operator while the service runs.
+    let listed = devices(&["devices"]);
+    assert!(!listed.contains(&first), "{listed}");
+    let id = serde_json::from_str::<Value>(&listed).unwrap()["devices"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    devices(&["revoke", "--session", &id]);
+    assert_eq!(recover(srv.address, &first, "same-origin").0, 401);
+    stop(srv);
+    let srv = spawn();
+    assert_eq!(recover(srv.address, &first, "same-origin").0, 401);
+    stop(srv);
+
+    // Idle expiry: a fresh pairing, then 30 unused days.
+    let second_token = "second-enrollment-token-0123456789";
+    fs::write(&token_file, second_token).expect("token file");
+    let srv = spawn();
+    let (second, _) = enroll(srv.address, second_token);
+    assert_eq!(recover(srv.address, &second, "same-origin").0, 200);
+    rusqlite::Connection::open(&session_store)
+        .unwrap()
+        .execute(
+            "UPDATE device_sessions SET expires_at = expires_at - 30 * 24 * 60 * 60 - 120
+             WHERE revoked = 0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(recover(srv.address, &second, "same-origin").0, 401);
+    stop(srv);
+
+    let bytes = fs::read(&session_store).expect("session store");
+    for secret in [first.as_str(), second.as_str(), ENROLL_TOKEN, second_token] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
 }

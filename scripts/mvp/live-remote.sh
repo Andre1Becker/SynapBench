@@ -10,25 +10,23 @@
 # 0600) and writes a primary-only run-local route copy (version 1, the failover
 # object removed, so no second route is configured or authorized) pointing at
 # those copies, generates the
-# run-local TLS certificate/key pair (`impkeeper certificate generate`), the
-# one-time enrollment token file (`impkeeper enrollment issue`) and the owner
-# re-authentication secret file (all mode 0600, never printed) and starts a
-# real `impkeeper serve` process with --provider-route over TLS
-# (--api-tls-cert/--api-tls-key), --api-write, the enrollment token file and
-# the owner reauth file. The LAN address is overridable through API_ADDR
-# (loopback default 127.0.0.1:8443). The bootstrap token file is NOT backed by
-# a durable token store on purpose: a restarted service re-arms the token file
-# so the second device can re-enroll after the restart (lan-tls section 4/8).
+# run-local TLS certificate/key pair (`impkeeper certificate generate`) and the
+# one-time enrollment token file (`impkeeper enrollment issue`) (all mode 0600,
+# never printed) and starts a real `impkeeper serve` process with
+# --provider-route over TLS (--api-tls-cert/--api-tls-key), --api-write and
+# the enrollment token file. The LAN address is overridable through API_ADDR
+# (loopback default 127.0.0.1:8443). The paired device session is stored beside
+# the database and stays valid across the restart (lan-tls section 4/8).
 #
-# After the client enrolls, re-authenticates, submits the task and streams the
+# After the client enrolls, submits the task and streams the
 # events up to the durable approval wait, it decides the one-time read
 # approval; the task then resumes by itself. That durable approval checkpoint is
 # what this script waits for: it stops the first service through its stop
 # file, starts a second service on the same database and run-local stores
 # (still no injection or extra seed), waits until the task completed and
-# the client revoked its second session, holds HOLD_SECONDS (default 5) so the
+# the client revoked its session, holds HOLD_SECONDS (default 5) so the
 # client can finish its refusal checks, and stops the second service through
-# its stop file. The client re-enrolls with the token file and reconnects the
+# its stop file. The client keeps its session and reconnects the
 # event stream with the saved signed cursor.
 #
 # Running it authorizes the provider calls: one project-A read task on the
@@ -51,8 +49,8 @@
 # - run-local route and store copies prepared (primary-only version-1 route
 #   copy); source route and stores unchanged, including an initially absent
 #   source broker_audit_db path and any new -wal/-shm sidecar;
-# - TLS certificate, enrollment token and owner reauth files exist with
-#   private modes (certificate 0644, key/token/reauth 0600, run directory 0700);
+# - TLS certificate and enrollment token files exist with private modes
+#   (certificate 0644, key/token 0600, run directory 0700);
 # - the first service reached product_api_ready over TLS and parked the task
 #   waiting for approval;
 # - the first service stopped through the stop file and exited zero;
@@ -61,14 +59,14 @@
 # - the task completed with the cited answer in exactly one service run (one
 #   waiting tick, one completed tick, one effect_confirmed);
 # - the audit log records the submission, the approval decision, no resume,
-#   two enrollments (second device re-enrollment after the restart) and the
+#   exactly one enrollment (the pairing survives the restart) and the
 #   session revocation;
 # - the stored events are contiguous from sequence 1 with one effect_confirmed
 #   and one completed status event;
 # - no quota or rate-limit wait tick was emitted;
 # - the broker audit log is readable and records more than zero and at most
 #   three credential_use rows for this run (the documented request bound);
-# - no secret value (enrollment token, owner reauth secret, route vault
+# - no secret value (enrollment token, route vault
 #   passphrase, private key material fragments) appears in the service stdout,
 #   stderr, service database, product API audit database or broker audit
 #   database (required target files must exist).
@@ -222,7 +220,7 @@ with open(sys.argv[2], "w") as handle:
     handle.write(str(before))
 PY
 
-# --- Run-local TLS certificate, one-time enrollment token and owner reauth ---
+# --- Run-local TLS certificate and one-time enrollment token ---
 mkdir -m 700 -- "$DIR/tls"
 SANS=(--san "$API_HOST")
 [[ $API_HOST == localhost ]] || SANS+=(--san localhost)
@@ -236,15 +234,7 @@ chmod 600 -- "$DIR/certificate.json"
 ISSUE_JSON=$("$BIN" enrollment issue --token-file "$DIR/enroll.token")
 printf '%s\n' "$ISSUE_JSON" >"$DIR/enrollment.json"
 chmod 600 -- "$DIR/enrollment.json"
-python3 - "$DIR/owner.reauth" <<'PY'
-import os, secrets, sys
-
-secret = secrets.token_urlsafe(32)
-fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, "w") as handle:
-    handle.write(secret + "\n")
-PY
-echo "TLS certificate, enrollment token and owner reauth files prepared under $DIR" >&2
+echo "TLS certificate and enrollment token files prepared under $DIR" >&2
 
 PID1=""
 PID2=""
@@ -304,7 +294,6 @@ start_serve() {
     --api-allowed-origin "$ORIGIN" \
     --api-audit-db "$DIR/api-audit.db" \
     --api-enrollment-token-file "$DIR/enroll.token" \
-    --api-owner-reauth-file "$DIR/owner.reauth" \
     --api-tls-cert "$DIR/tls/lan-cert.pem" \
     --api-tls-key "$DIR/tls/lan-key.pem" \
     --api-write --ask-read >"$DIR/serve-$label.out" 2>"$DIR/serve-$label.err" &
@@ -415,7 +404,6 @@ endpoint = {
     "origin": origin,
     "ca_cert": os.path.join(run_dir, "tls", "lan-cert.pem"),
     "token_file": os.path.join(run_dir, "enroll.token"),
-    "reauth_file": os.path.join(run_dir, "owner.reauth"),
     "project": project,
     "task_id": task_id,
     "goal": goal,
@@ -436,9 +424,8 @@ owner instructions (no secret value is printed by this script; only file paths):
   second device (copy the client script and these files, mode 0600, then remove them after the run):
     $DIR/tls/lan-cert.pem  -> ~/.config/impkeeper/lan-cert.pem (trust this certificate on the device)
     $DIR/enroll.token      -> ~/.config/impkeeper/enroll.token
-    $DIR/owner.reauth      -> ~/.config/impkeeper/owner.reauth
     then on the second device:
-    SERVER=https://$API_ADDR CACERT=~/.config/impkeeper/lan-cert.pem TOKEN_FILE=~/.config/impkeeper/enroll.token REAUTH_FILE=~/.config/impkeeper/owner.reauth bash live-remote-client.sh
+    SERVER=https://$API_ADDR CACERT=~/.config/impkeeper/lan-cert.pem TOKEN_FILE=~/.config/impkeeper/enroll.token bash live-remote-client.sh
   browser (owner manual step): open https://$API_ADDR in a browser that trusts $DIR/tls/lan-cert.pem
   restart: this script stops the first service after the approval checkpoint and starts a second service on the same database
 EOF
@@ -796,7 +783,7 @@ try:
 except (OSError, ValueError):
     checks["run-local route and store copies prepared; source route and stores unchanged"] = False
 
-# 2. TLS certificate, enrollment token and owner reauth files with private modes.
+# 2. TLS certificate and enrollment token files with private modes.
 try:
     with open(run_dir / "certificate.json") as handle:
         certificate = json.load(handle)
@@ -812,19 +799,17 @@ try:
     secrets_ok = (
         enrollment.get("issued") is True
         and mode(run_dir / "enroll.token") == 0o600
-        and mode(run_dir / "owner.reauth") == 0o600
         and mode(run_dir / "endpoint.json") == 0o600
         and mode(run_dir / "route.json") == 0o600
         and mode(run_dir) == 0o700
         and (run_dir / "enroll.token").stat().st_size >= 16
-        and (run_dir / "owner.reauth").stat().st_size >= 16
     )
     checks[
-        "TLS certificate, enrollment token and owner reauth files exist with private modes"
+        "TLS certificate and enrollment token files exist with private modes"
     ] = certificate_ok and secrets_ok
 except (OSError, ValueError):
     checks[
-        "TLS certificate, enrollment token and owner reauth files exist with private modes"
+        "TLS certificate and enrollment token files exist with private modes"
     ] = False
 
 lines1 = read_json_lines(run_dir / "serve-1.out")
@@ -908,7 +893,7 @@ try:
 except (OSError, ValueError, sqlite3.Error):
     checks["task completed with the cited answer in exactly one service run"] = False
 
-# 7. Audit log: submit, approval decision, no resume, re-enrollment and revocation.
+# 7. Audit log: submit, approval decision, no resume, one pairing and revocation.
 try:
     audit_db = run_dir / "api-audit.db"
 
@@ -931,9 +916,9 @@ try:
     resume = audit_count("remote_session", "allowed", '%"action":"resume"%')
     revoked = audit_count("session_revoked", "allowed", '%"target_session"%')
     checks[
-        "audit log records submission, approval decision, no resume, re-enrollment after the restart and revocation"
+        "audit log records submission, approval decision, no resume, one pairing and revocation"
     ] = (
-        enrollments == 2
+        enrollments == 1
         and submit == 1
         and approve == 1
         and resume == 0
@@ -941,7 +926,7 @@ try:
     )
 except (OSError, ValueError, sqlite3.Error):
     checks[
-        "audit log records submission, approval decision, no resume, re-enrollment after the restart and revocation"
+        "audit log records submission, approval decision, no resume, one pairing and revocation"
     ] = False
 
 # 8. Stored events contiguous with one effect_confirmed and a completed event.
@@ -1017,7 +1002,6 @@ except (OSError, ValueError, KeyError, sqlite3.Error):
 # 11. No secret value in service output or databases.
 try:
     token = (run_dir / "enroll.token").read_text().strip()
-    reauth = (run_dir / "owner.reauth").read_text().strip()
     passphrase = ""
     passphrase_path = route.get("vault_passphrase_file")
     if passphrase_path:
@@ -1043,7 +1027,6 @@ try:
     )
     secrets = [
         token.encode(),
-        reauth.encode(),
         passphrase.encode(),
         *key_fragments,
     ]
@@ -1074,7 +1057,6 @@ try:
             leaked = True
     required_ok = (
         len(token) >= 16
-        and len(reauth) >= 16
         and bool(passphrase)
         and len(key_fragments) >= 2
     )

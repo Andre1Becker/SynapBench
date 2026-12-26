@@ -141,6 +141,17 @@ impl Orchestrator {
         Ok(self.db.revoke_extension(change, clock, redactor)?)
     }
 
+    pub fn extension_project_revoked(
+        &self,
+        project_id: &str,
+        extension_id: &str,
+        version: &str,
+    ) -> Result<bool, OrchestratorError> {
+        Ok(self
+            .db
+            .extension_project_revoked(project_id, extension_id, version)?)
+    }
+
     pub fn list_extension_activations(
         &self,
         project_id: &str,

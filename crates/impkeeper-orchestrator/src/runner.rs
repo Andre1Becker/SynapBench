@@ -43,8 +43,7 @@ use impkeeper_runtime::{
     run_report_continuation,
 };
 use impkeeper_security::approvals::{
-    ApprovalError, ApprovalScope, ApprovalStatus, ApprovalStore, ReauthProof,
-    reject_model_authority,
+    ApprovalError, ApprovalScope, ApprovalStatus, ApprovalStore, OwnerProof, reject_model_authority,
 };
 use impkeeper_security::broker::Broker;
 use impkeeper_security::policy::{PolicyEngine, RiskTier};
@@ -65,7 +64,7 @@ use crate::{
 };
 
 /// Version of the headless runner contract.
-pub const RUNNER_CONTRACT_VERSION: u32 = 34;
+pub const RUNNER_CONTRACT_VERSION: u32 = 35;
 /// Synthetic account id used by the loopback fixture route.
 pub const RUNNER_LOOPBACK_ACCOUNT: &str = "loopback-fixture";
 /// Static candidate fields shared by the CLI failover candidates and the
@@ -2055,7 +2054,7 @@ fn run_fresh(
         .is_some_and(|approval| matches!(approval.status, ApprovalStatus::Pending));
     if request.approve_read && pending {
         let principal = reject_model_authority("owner").map_err(|_| RunnerError::Approval)?;
-        let proof = ReauthProof::from_authenticated_session(
+        let proof = OwnerProof::from_authenticated_session(
             &principal,
             "headless-owner-session",
             clock.now_unix_seconds(),
