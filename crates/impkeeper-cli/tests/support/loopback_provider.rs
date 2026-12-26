@@ -222,12 +222,12 @@ fn chunk(delta: Value) -> String {
     format!("data: {payload}\n\n")
 }
 
-fn last_chunk(finish_reason: &str) -> String {
+fn last_chunk(finish_reason: &str, output_tokens: u32) -> String {
     let payload = json!({
         "id": "071f229d-daa0-4557-a580-106a22e8df73",
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": finish_reason}],
-        "usage": {"prompt_tokens": 40, "completion_tokens": 60, "total_tokens": 100},
+        "usage": {"prompt_tokens": 40, "completion_tokens": output_tokens, "total_tokens": 40 + output_tokens},
     });
     format!("data: {payload}\n\ndata: [DONE]\n\n")
 }
@@ -237,7 +237,7 @@ fn fragments(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The modelled assistant: builds the SSE answer to an accepted request.
-fn answer(profile: Profile, body: &Value) -> Result<String, String> {
+fn answer(profile: Profile, body: &Value, output_tokens: u32) -> Result<String, String> {
     let messages = body["messages"].as_array().ok_or("messages missing")?;
     let system: String = messages
         .iter()
@@ -273,7 +273,7 @@ fn answer(profile: Profile, body: &Value) -> Result<String, String> {
         for part in fragments(&text) {
             sse.push_str(&chunk(json!({"content": part})));
         }
-        sse.push_str(&last_chunk("stop"));
+        sse.push_str(&last_chunk("stop", output_tokens));
         return Ok(sse);
     }
     let tool = &body["tools"][0]["function"];
@@ -298,7 +298,7 @@ fn answer(profile: Profile, body: &Value) -> Result<String, String> {
             "index": 0, "function": {"arguments": part},
         }]})));
     }
-    sse.push_str(&last_chunk("tool_calls"));
+    sse.push_str(&last_chunk("tool_calls", output_tokens));
     Ok(sse)
 }
 
@@ -313,10 +313,15 @@ pub struct Provider {
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Exchange>>>,
     script: Arc<Mutex<Scripted>>,
+    output_tokens: Arc<Mutex<u32>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Provider {
+    pub fn set_output_tokens(&self, tokens: u32) {
+        *self.output_tokens.lock().expect("output tokens") = tokens;
+    }
+
     /// Switches the running provider to answer continuation requests with
     /// `429 insufficient_quota` (or back to normal replies).
     pub fn set_quota_after_tool(&self, enabled: bool) {
@@ -412,6 +417,8 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
     let seen_thread = Arc::clone(&seen);
     let script = Arc::new(Mutex::new(initial));
     let script_thread = Arc::clone(&script);
+    let output_tokens = Arc::new(Mutex::new(60));
+    let output_tokens_thread = Arc::clone(&output_tokens);
     let handle = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(120);
         while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -440,7 +447,8 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
                 .as_array()
                 .is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
             let scripted = *script_thread.lock().expect("script");
-            let reply = check_rules(profile, &body).and_then(|()| answer(profile, &body));
+            let tokens = *output_tokens_thread.lock().expect("output tokens");
+            let reply = check_rules(profile, &body).and_then(|()| answer(profile, &body, tokens));
             let (status, content_type, payload, refusal, retry_after) = match reply {
                 Ok(_) if scripted == Scripted::RateLimited(0) => (
                     "429 Too Many Requests",
@@ -501,6 +509,7 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
         stop,
         seen,
         script,
+        output_tokens,
         handle: Some(handle),
     }
 }

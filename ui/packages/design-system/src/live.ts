@@ -1201,7 +1201,7 @@ export interface LivePairedSession {
 export async function fetchLivePairedSession(input: {
   apiBase: string;
   fetchImpl?: typeof fetch;
-}): Promise<ParseResult<LivePairedSession>> {
+}): Promise<ParseResult<LivePairedSession> & { failureStatus?: number }> {
   const base = validateLiveApiBase(input.apiBase);
   if (!base.ok) {
     return base;
@@ -1230,7 +1230,7 @@ export async function fetchLivePairedSession(input: {
     !Array.isArray(value.projects) ||
     !value.projects.every((project) => typeof project === 'string')
   ) {
-    return { ok: false, label: LIVE_PAYLOAD_INVALID };
+    return { ok: false, label: LIVE_PAYLOAD_INVALID, failureStatus: response.status };
   }
   return {
     ok: true,

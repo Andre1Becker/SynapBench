@@ -816,11 +816,27 @@ export function LiveWorkspace({
     // Without a token, reuse the pairing this browser already has.
     if (tokenInput === '') {
       const paired = await fetchLivePairedSession({ apiBase: base, fetchImpl });
-      if (paired.ok && paired.value.projects.includes(projectInput)) {
-        setBusy(false);
+      setBusy(false);
+      // An empty token never enrolls: say why the pairing could not be used.
+      if (!paired.ok) {
+        const status = paired.failureStatus;
+        setError(
+          paired.label === 'network_error'
+            ? 'The product API is not reachable.'
+            : status === 204 || status === 401
+              ? 'This browser has no active pairing. Enter an enrollment token; only a paired browser may leave it blank.'
+              : status === 429
+                ? liveErrorLabel('too many authentication failures')
+                : status !== undefined && status >= 500
+                  ? 'The product API is unavailable. Try again later.'
+                  : 'Unexpected product API response.',
+        );
+      } else if (!paired.value.projects.includes(projectInput)) {
+        setError('This paired browser has no access to that project. Check the project id.');
+      } else {
         await openSession(paired.value, projectInput);
-        return;
       }
+      return;
     }
     const enrolled = await enrollLiveDevice({
       apiBase: base,

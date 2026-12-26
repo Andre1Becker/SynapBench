@@ -5769,6 +5769,7 @@ fn cli_serve_api_unix_socket_mode_enrolls_reads_and_refuses_anonymous() {
     );
     let (status, head, body) = raw_unix_http(&socket_path, &enroll_request);
     assert_eq!(status, 200, "unix socket enrollment: {body}");
+    assert!(head.contains("Cache-Control: no-store"));
     let enrolled: Value = serde_json::from_str(&body).expect("enroll JSON");
     let cookie = enrolled["cookie_value"]
         .as_str()
@@ -6833,7 +6834,7 @@ fn cli_serve_pause_during_the_continuation_keeps_the_confirmed_read() {
 
 /// Stop, cancel and a pause that is resumed before the provider answers all
 /// release the claim; none of them may end the service loop.
-fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after: &str) {
+fn control_releases_claim_in_flight(gated: usize, action: &str, resume_after_cancel: bool) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("control.sqlite");
     let root = dir.path().join(PROJECT);
@@ -6864,7 +6865,7 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
         assert!(Instant::now() < deadline, "provider call never sent");
         thread::sleep(Duration::from_millis(10));
     }
-    for action in actions {
+    let control = |action: &str, expected_status: &str| {
         let (_, detail) = get_json(address, "/api/v1/projects/project-a/tasks/task-1", &cookie);
         let body = json!({"action": action, "expected_version": detail["task"]["version"]});
         let (status, value) = post(
@@ -6872,31 +6873,65 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
             &body.to_string(),
         );
         assert_eq!(status, 200, "{action}: {value}");
+        assert_eq!(
+            value["task"]["status"], expected_status,
+            "{action}: {value}"
+        );
+    };
+    let next_run = |srv: &mut ApiServe| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let line = srv
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("runner tick");
+            srv.stdout_lines.push(line.clone());
+            let tick: Value = serde_json::from_str(&line).expect("tick JSON");
+            assert_ne!(tick["kind"], "error", "{tick}");
+            if tick["kind"] == "ran" {
+                break tick;
+            }
+            assert!(Instant::now() < deadline, "no runner tick: {tick}");
+        }
+    };
+    let stopped_status = match action {
+        "stop" => "stopped",
+        "cancel" => "cancelled",
+        "pause" => "paused",
+        _ => panic!("unsupported control: {action}"),
+    };
+    control(action, stopped_status);
+    if action == "pause" && !resume_after_cancel {
+        control("resume", "queued");
+    }
+
+    // Keep the response gated until cancellation is observed. With immediate
+    // resume, the failed tick may have sampled either side of that commit.
+    let tick = next_run(&mut srv);
+    let released = &tick["runner"];
+    assert_eq!(released["outcome"], "failed", "{tick}");
+    if action == "pause" && !resume_after_cancel {
+        assert!(
+            matches!(released["status"].as_str(), Some("paused" | "queued")),
+            "{tick}"
+        );
+    } else {
+        assert_eq!(released["status"], stopped_status, "{tick}");
+    }
+    assert_eq!(released["reason"], "lease_lost", "{tick}");
+    assert_eq!(released["provider_turns"], gated + 1, "{tick}");
+    assert_eq!(released["tool_dispatched"], gated == 1, "{tick}");
+
+    if action == "pause" && resume_after_cancel {
+        control("resume", "queued");
     }
     provider.release();
-    let mut released = false;
-    loop {
-        let line = srv
-            .rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("tick line");
-        srv.stdout_lines.push(line.clone());
-        let tick: Value = serde_json::from_str(&line).expect("tick JSON");
-        assert_ne!(tick["kind"], "error", "{tick}");
-        if !released && tick["kind"] == "ran" {
-            assert_eq!(tick["runner"]["outcome"], "failed", "{tick}");
-            assert_eq!(tick["runner"]["status"], status_after, "{tick}");
-            assert_eq!(tick["runner"]["reason"], "lease_lost", "{tick}");
-            assert_eq!(tick["runner"]["provider_turns"], gated + 1, "{tick}");
-            assert_eq!(tick["runner"]["tool_dispatched"], gated == 1, "{tick}");
-            released = true;
-            if status_after != "queued" {
-                break;
-            }
-        } else if released && tick["kind"] == "ran" {
-            assert_eq!(tick["runner"]["outcome"], "completed", "{tick}");
-            break;
-        }
+    if action == "pause" {
+        let tick = next_run(&mut srv);
+        assert_eq!(tick["runner"]["outcome"], "completed", "{tick}");
+        assert_eq!(tick["runner"]["status"], "completed", "{tick}");
+        assert_eq!(tick["runner"]["tool_dispatched"], true, "{tick}");
+        assert_eq!(provider.request_count(), 3, "{tick}");
     }
     fs::write(&stop_file, b"stop").expect("stop file");
     let summary = read_api_summary(&mut srv.stdout_lines, &srv.rx);
@@ -6906,17 +6941,22 @@ fn control_releases_claim_in_flight(gated: usize, actions: &[&str], status_after
 
 #[test]
 fn cli_serve_stop_during_a_provider_call_keeps_the_service_running() {
-    control_releases_claim_in_flight(0, &["stop"], "stopped");
+    control_releases_claim_in_flight(0, "stop", false);
 }
 
 #[test]
 fn cli_serve_cancel_during_the_continuation_keeps_the_service_running() {
-    control_releases_claim_in_flight(1, &["cancel"], "cancelled");
+    control_releases_claim_in_flight(1, "cancel", false);
 }
 
 #[test]
 fn cli_serve_pause_and_resume_before_the_provider_answers_completes() {
-    control_releases_claim_in_flight(0, &["pause", "resume"], "queued");
+    control_releases_claim_in_flight(0, "pause", false);
+}
+
+#[test]
+fn cli_serve_pause_reports_cancelled_claim_before_resume_and_provider_reply() {
+    control_releases_claim_in_flight(0, "pause", true);
 }
 
 #[test]

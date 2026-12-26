@@ -13,7 +13,7 @@ Current-only working list for the path to the first MVP demonstration. It lists 
 **Open findings** from the [live-evidence preparation](packages/evidence/WP15-integration-release-slices.md#mvp-live-evidence-preparation-result-fixture-backed-2026-12-25) review:
 
 - Finding 2 (failover target quota wait) did not reproduce and stays open ([investigation](packages/WP05-orchestrator.md#investigation-slice--failover-target-quota-wait)).
-- Live evidence for scoped provider-key redaction and the usage-report stdout canary guard.
+- Scoped provider-key redaction still needs evidence for the actual key values and the claimed artifact scope. The usage-report stdout canary guard has [offline replay evidence from a retained live run](packages/evidence/WP15-integration-release-slices.md#offline-usage-report-guard-replay).
 
 Expect 1–3 fix slices from the first end-to-end run with real providers.
 
@@ -23,7 +23,7 @@ No agent session makes a live provider call without explicit owner authorization
 
 4. **Project isolation and canary proof**: recorded on the live route and database ([live evidence 2026-12-25](packages/evidence/WP15-integration-release-slices.md#live-evidence--owner-run-scripts-2026-12-25)). Open: canary absence in model input, which a live route cannot show (no request payload is recorded); only the loopback fixture test observes it.
 9. **MVP demonstration run.** Fresh smoke runs for both providers on the demo day, the run with both providers, remote browser disconnect, comparison with an uninterrupted run, redacted trace and usage report. A report and canary-checked export of the 2026-12-24 restart run is recorded without the comparison ([live evidence 2026-12-25](packages/evidence/WP15-integration-release-slices.md#live-evidence--owner-run-scripts-2026-12-25)).
-11. **Acceptance.** Fresh independent agent review before the demo, owner manual checks on the Linux desktop (Linux-first packaging where the run needs it), then execute and document the demonstration.
+11. **Acceptance.** The [independent pre-demo review](packages/evidence/WP15-integration-release-slices.md#independent-pre-demo-review) is recorded. Retain the owner-reported desktop checks, run the [owner demo sequence](runbooks/mvp-demo.md#12-owner-sequence--both-providers-and-uninterrupted-comparison), and record what the live demonstration actually covered.
 
 ## After the MVP (not MVP-blocking)
 

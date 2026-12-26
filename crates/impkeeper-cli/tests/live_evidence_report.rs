@@ -276,14 +276,31 @@ fn build_restart_run(root: &Path, route: &Path) -> PathBuf {
 /// Build an uninterrupted finished reference run directory on a fresh database
 /// with a run-local copy of the route and stores, capturing `run` stdout.
 fn build_reference_run(root: &Path, route: &Path) -> PathBuf {
-    let ref_dir = root.join("reference-run");
+    build_direct_run(root, route, false)
+}
+
+fn build_direct_run(root: &Path, route: &Path, handover: bool) -> PathBuf {
+    let ref_dir = root.join(if handover {
+        "handover-run"
+    } else {
+        "reference-run"
+    });
     fs::create_dir_all(&ref_dir).expect("reference dir");
     copy_dir(
         &repo_root().join("fixtures/mvp/project-a"),
         &ref_dir.join("project-a"),
     );
     prepare_run_route(route, &ref_dir);
-    let output = Command::new(env!("CARGO_BIN_EXE_impkeeper"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_impkeeper"));
+    if handover {
+        let local_route = ref_dir.join("route.json");
+        let mut value: Value =
+            serde_json::from_slice(&fs::read(&local_route).expect("route")).expect("route JSON");
+        value["failover"]["paid_fallback_authorized"] = json!(true);
+        fs::write(local_route, serde_json::to_vec(&value).expect("route JSON"))
+            .expect("authorize fixture handover");
+    }
+    command
         .arg("run")
         .arg("--db")
         .arg(ref_dir.join("orchestrator.sqlite"))
@@ -293,15 +310,18 @@ fn build_reference_run(root: &Path, route: &Path) -> PathBuf {
         .args(["--report", "reports/test-report.json"])
         .arg("--provider-route")
         .arg(ref_dir.join("route.json"))
-        .args(["--approve-read", "--max-output-tokens", "1024"])
-        .output()
-        .expect("reference run");
+        .args(["--approve-read", "--max-output-tokens", "1024"]);
+    if handover {
+        command.args(["--inject-quota-at-request", "2"]);
+    }
+    let output = command.output().expect("direct run");
     assert!(
         output.status.success(),
-        "reference run failed: {}",
+        "direct run failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    fs::write(ref_dir.join("run.out"), &output.stdout).expect("reference run output");
+    let log_name = if handover { "outcome.json" } else { "run.out" };
+    fs::write(ref_dir.join(log_name), &output.stdout).expect("direct run output");
     ref_dir
 }
 
@@ -395,7 +415,11 @@ fn live_report_script_reports_and_compares_with_a_given_reference_run() {
     let root = dir.path();
     let (_tls, primary, fallback, route) = setup(root);
     let run_dir = build_restart_run(root, &route);
+    primary.set_output_tokens(65);
     let ref_dir = build_reference_run(root, &route);
+    // The owner-run handover script saves the same CLI JSON under this name.
+    fs::rename(ref_dir.join("run.out"), ref_dir.join("outcome.json"))
+        .expect("owner runner log name");
     let seen_primary = primary.finish();
     let seen_fallback = fallback.finish();
     assert_eq!(
@@ -433,6 +457,10 @@ fn live_report_script_reports_and_compares_with_a_given_reference_run() {
         "restart difference missing:\n{stderr}"
     );
     assert!(
+        stderr.contains("expected difference (usage): token totals"),
+        "independent token totals were not classified:\n{stderr}"
+    );
+    assert!(
         !stderr.contains("unexpected difference"),
         "unexpected difference reported:\n{stderr}"
     );
@@ -458,6 +486,41 @@ fn live_report_script_reports_and_compares_with_a_given_reference_run() {
     );
     assert!(workspace.join("out/usage-json.out").is_file());
     assert!(workspace.join("out/usage-human.out").is_file());
+}
+
+#[test]
+fn live_report_compares_paid_handover_with_primary_only_reference() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_tls, primary, fallback, route) = setup(root);
+    fallback.set_output_tokens(70);
+    let run_dir = build_direct_run(root, &route, true);
+    let before = snapshot(&run_dir);
+    let result = run_script(&root.join("reports"), &["--with-reference"], &run_dir);
+    assert_eq!(
+        primary.finish().len(),
+        3,
+        "one tool turn then two reference turns"
+    );
+    assert_eq!(fallback.finish().len(), 1, "one handover continuation only");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success(),
+        "handover comparison failed:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("expected difference (usage): token totals"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("ok   both runs report the same number of effect_confirmed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        snapshot(&run_dir),
+        before,
+        "source handover directory changed"
+    );
 }
 
 #[test]

@@ -426,7 +426,7 @@ owner instructions (no secret value is printed by this script; only file paths):
     $DIR/enroll.token      -> ~/.config/impkeeper/enroll.token
     then on the second device:
     SERVER=https://$API_ADDR CACERT=~/.config/impkeeper/lan-cert.pem TOKEN_FILE=~/.config/impkeeper/enroll.token bash live-remote-client.sh
-  browser (owner manual step): open https://$API_ADDR in a browser that trusts $DIR/tls/lan-cert.pem
+  browser: this API-client check does not serve the web UI; use the separate LAN browser flow in docs/runbooks/mvp-demo.md section 8
   restart: this script stops the first service after the approval checkpoint and starts a second service on the same database
 EOF
 

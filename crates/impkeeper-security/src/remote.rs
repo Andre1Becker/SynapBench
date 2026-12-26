@@ -1522,6 +1522,9 @@ fn handle_enroll(shared: &Shared, request: &HttpRequest, peer: &str) -> EnrollRe
     response
         .extra_headers
         .push(session_cookie(shared, &session_token));
+    response
+        .extra_headers
+        .push(("Cache-Control".into(), "no-store".into()));
     EnrollResult { response }
 }
 

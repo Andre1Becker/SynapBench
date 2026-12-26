@@ -62,6 +62,12 @@ Proposed 2026-12-25 under the standing owner approval. Objective: turn the open 
 
 Allowed paths: `scripts/mvp/`, `crates/impkeeper-cli/tests/`, `docs/runbooks/mvp-demo.md`, this brief and its evidence file, the MVP task list. No production Rust, schema, contract or dependency change; findings that need one are recorded and carried forward. Budget: 4 agent-hours, no live provider call, no real credential. Acceptance: each script runs unchanged in a Rust test over loopback TLS, fails closed in at least one negative case, never prints a secret and never modifies the source route or stores. Fixture results are not live evidence and close no MVP item.
 
+## Current slice — independent pre-demo review
+
+Objective: review the documented MVP path at `4e50dc4` (including the follow-up fixes in `ce85c3c`), resolve demo-relevant findings, stabilize the in-flight pause/resume test and classify existing live evidence without sending a request. Scope: the demo scripts, runbooks, MVP status and owning implementation/tests only where a specific finding requires a fix. Use read-only GitHub CI and live-artifact inspection, local Rust/Node/loopback fixtures and independent reviewers. Budget: one review/fix slice, €0 provider spend, zero agent live provider requests, no credential retrieval; retained owner run directories are read-only.
+
+Acceptance: record the base CI result, independent findings and dispositions; reproduce or explicitly exercise the failing test ordering and run adjacent fixtures; distinguish retained live evidence from local verification; give the owner the bounded two-provider run and comparison commands. The owner executes the demonstration; no package closure or gate exit is in scope.
+
 ## Slice history
 
 Accepted slice proposals and their results are recorded verbatim in the [WP15 slice evidence](evidence/WP15-integration-release-slices.md). New accepted slices add one line here and their detail there.
@@ -72,5 +78,6 @@ Accepted slice proposals and their results are recorded verbatim in the [WP15 sl
 
 Per-slice results are in the [slice evidence](evidence/WP15-integration-release-slices.md#result):
 
+- [Independent pre-demo review](evidence/WP15-integration-release-slices.md#independent-pre-demo-review)
 - [MVP live-evidence preparation result (fixture-backed; open live-path findings listed)](evidence/WP15-integration-release-slices.md#mvp-live-evidence-preparation-result-fixture-backed-2026-12-25)
 - [Reproducible MVP demo fixture and runbook result (fixture-backed, independently reviewed, accepted under the standing owner approval)](evidence/WP15-integration-release-slices.md#reproducible-mvp-demo-fixture-and-runbook-result-fixture-backed-independently-reviewed-accepted-under-the-standing-owner-approval)

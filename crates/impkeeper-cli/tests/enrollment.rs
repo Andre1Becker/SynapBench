@@ -7,6 +7,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use impkeeper_security::enrollment_store::EnrollmentTokenStore;
+use impkeeper_security::session_store::SessionStore;
 use serde_json::Value;
 
 const ORIGIN: &str = "http://localhost:5173";
@@ -573,6 +575,142 @@ fn cli_enrollment_issue_show_reissue_drive_serve_enrollment_rotation() {
             .any(|line| line.contains(&second_token) || line.contains(&first_token)),
         "serve stdout leaked a token"
     );
+}
+
+#[test]
+fn cli_enrollment_contain_revokes_all_sessions_and_pending_tokens_with_audit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("service.sqlite");
+    let root = dir.path().join("project-a");
+    copy_fixture_project("project-a", &root);
+    let audit_db = dir.path().join("audit.db");
+    let token_file = dir.path().join("enroll.token");
+    let session_path = dir.path().join("sessions.sqlite");
+    let store_path = dir.path().join("tokens.sqlite");
+    let token_text = token_file.display().to_string();
+    let session_text = session_path.display().to_string();
+    let store_text = store_path.display().to_string();
+    let audit_text = audit_db.display().to_string();
+    let serve_with_stores = |stop: &Path| {
+        let mut args = serve_args(&db, &root, &audit_db, &token_file, stop);
+        args.extend([
+            "--api-session-store".into(),
+            session_text.clone(),
+            "--api-enrollment-token-store".into(),
+            store_text.clone(),
+        ]);
+        spawn_serve_process(&args)
+    };
+    let (code, _, stderr) = run_cli(&["enrollment", "issue", "--token-file", &token_text]);
+    assert_eq!(code, 0, "{stderr}");
+    let first = fs::read_to_string(&token_file).expect("token");
+
+    let stop_one = dir.path().join("stop-one");
+    let mut serve = serve_with_stores(&stop_one);
+    assert_eq!(enroll(serve.ready_address(), &first).0, 200);
+    fs::write(&stop_one, "").expect("stop file");
+    assert_eq!(serve.stop().0, 0);
+    let pending = "enroll-7777777777777777777777777777777777777777777777777777777777777777";
+    EnrollmentTokenStore::open(&store_path)
+        .expect("token store")
+        .insert_pending(pending, 1)
+        .expect("pending");
+
+    let base = ["enrollment", "contain", "--session-store", &session_text];
+    let full = [
+        "--enrollment-token-store",
+        &store_text,
+        "--audit-db",
+        &audit_text,
+        "--service-stopped",
+    ];
+    // Missing confirmation or token-store choice is refused.
+    let without_flag = [&base[..], &full[..4]].concat();
+    assert_ne!(run_cli(&without_flag).0, 0);
+    let without_choice = [&base[..], &full[2..]].concat();
+    assert_ne!(run_cli(&without_choice).0, 0);
+    // Do not create a schema at a typed but empty store path.
+    let empty = dir.path().join("empty.sqlite");
+    fs::write(&empty, []).expect("empty file");
+    let empty_text = empty.display().to_string();
+    let mut bad_tokens = [&base[..], &full[..]].concat();
+    bad_tokens[5] = &empty_text;
+    assert_ne!(run_cli(&bad_tokens).0, 0);
+    let mut bad_sessions = [&base[..], &full[..]].concat();
+    bad_sessions[3] = &empty_text;
+    assert_ne!(run_cli(&bad_sessions).0, 0);
+    assert_eq!(fs::metadata(empty).expect("empty store metadata").len(), 0);
+    // An unusable audit database changes nothing.
+    let missing = dir.path().join("missing.db").display().to_string();
+    let mut bad_audit = [&base[..], &full[..]].concat();
+    bad_audit[7] = &missing;
+    assert_ne!(run_cli(&bad_audit).0, 0);
+    let sessions = SessionStore::open(&session_path).expect("sessions");
+    assert!(!sessions.list().expect("list")[0].revoked);
+
+    // A failing token step still revokes sessions and is reported and audited.
+    let trigger = rusqlite::Connection::open(&store_path).expect("conn");
+    trigger
+        .execute_batch(
+            "CREATE TRIGGER fail_revoke BEFORE UPDATE ON enrollment_tokens
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .expect("trigger");
+    let command = [&base[..], &full[..]].concat();
+    let (code, stdout, stderr) = run_cli(&command);
+    assert_ne!(code, 0, "{stdout}");
+    assert!(
+        stderr.contains("pending_revoked=FAILED, sessions_revoked=1"),
+        "{stderr}"
+    );
+    assert!(sessions.list().expect("list")[0].revoked);
+    trigger
+        .execute_batch("DROP TRIGGER fail_revoke;")
+        .expect("drop");
+
+    let (code, stdout, stderr) = run_cli(&command);
+    assert_eq!(code, 0, "{stderr}");
+    let result: Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(result["pending_revoked"], 1);
+    assert_eq!(result["sessions_revoked"], 0);
+    let audit = rusqlite::Connection::open(&audit_db).expect("audit");
+    let outcomes: Vec<String> = audit
+        .prepare("SELECT outcome FROM audit_log WHERE actor = 'operator-host' ORDER BY seq")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(outcomes, ["started", "partial", "started", "completed"]);
+
+    let id = sessions.list().expect("list")[0].session_id.clone();
+    let (code, stdout, stderr) = run_cli(&[
+        "enrollment",
+        "revoke",
+        "--session-store",
+        &session_text,
+        "--session",
+        &id,
+        "--audit-db",
+        &audit_text,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let result: Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(result["audited"], true);
+    let rows: i64 = audit
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE target = 'enrollment revoke'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(rows, 2);
+
+    let stop_two = dir.path().join("stop-two");
+    let mut serve = serve_with_stores(&stop_two);
+    assert_eq!(enroll(serve.ready_address(), pending).0, 401);
+    fs::write(&stop_two, "").expect("stop file");
+    assert_eq!(serve.stop().0, 0);
 }
 
 fn spawn_serve_process(args: &[String]) -> ServeProcess {

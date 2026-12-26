@@ -216,6 +216,18 @@ impl SessionStore {
         Ok(changed == 1)
     }
 
+    /// Revoke every unrevoked device; returns how many were revoked.
+    pub fn revoke_all(&self) -> Result<u64, SessionStoreError> {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE device_sessions SET revoked = 1 WHERE revoked = 0",
+                [],
+            )
+            .map_err(|_| SessionStoreError::Failed)?;
+        Ok(changed as u64)
+    }
+
     /// Next unused numeric suffix for `session-N` / `device-N`.
     pub fn next_sequence(&self) -> Result<u64, SessionStoreError> {
         let max: i64 = self

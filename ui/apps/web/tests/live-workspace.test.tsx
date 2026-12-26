@@ -5476,6 +5476,58 @@ describe('paired session', () => {
     expect(api.calls.some((call) => call.url.endsWith('/api/v1/auth/enroll'))).toBe(false);
   });
 
+  it.each([
+    ['missing', () => new Response(null, { status: 204 }), 'has no active pairing'],
+    [
+      'revoked',
+      () => jsonResponse(401, { error: 'session expired or revoked' }),
+      'has no active pairing',
+    ],
+    [
+      'for another project',
+      () => jsonResponse(200, { session_id: 'session-2', csrf_token: CSRF, projects: ['other'] }),
+      'no access to that project',
+    ],
+    [
+      'behind an unavailable service',
+      () => jsonResponse(503, { error: 'source_unavailable' }),
+      'The product API is unavailable.',
+    ],
+    [
+      'behind an unreachable service',
+      () => {
+        throw new TypeError('offline');
+      },
+      'The product API is not reachable.',
+    ],
+  ])('explains a blank-token connect with a pairing %s', async (_name, respond, message) => {
+    const api = apiHarness(() => streamResponse([], true));
+    let probes = 0;
+    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+      // The probe on load finds no pairing, so the connect form stays up.
+      if (url.endsWith('/api/v1/auth/session')) {
+        probes += 1;
+        return probes === 1 ? new Response(null, { status: 204 }) : respond();
+      }
+      return api.fetchImpl(url, init);
+    }) as unknown as typeof fetch;
+    render(
+      <LiveWorkspace
+        storage={memoryStorage()}
+        fetchImpl={fetchImpl}
+        sleepImpl={async () => {}}
+        initialProject={golden.project_id}
+      />,
+    );
+    await settle();
+    fireEvent.click(screen.getByTestId('live-connect'));
+    await settle();
+    expect(screen.getByTestId('live-error').textContent).toContain(message);
+    expect(screen.getByTestId('live-token-input')).toBeTruthy();
+    expect((screen.getByTestId('live-connect') as HTMLButtonElement).disabled).toBe(false);
+    expect(api.calls.some((call) => call.url.endsWith('/api/v1/auth/enroll'))).toBe(false);
+  });
+
   it('unpairs only after a confirmation and returns to the connect form', async () => {
     const api = apiHarness(() => streamResponse([], true));
     render(

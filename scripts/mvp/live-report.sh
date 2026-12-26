@@ -6,7 +6,7 @@
 #
 # The script accepts a finished run directory in the layout written by
 # `live-restart-run.sh` (orchestrator.sqlite, project copy, route.json with its
-# stores copies, serve-*.out / run.out runner output) or any directory holding
+# stores copies, serve-*.out / run.out / outcome.json runner output) or any directory holding
 # `orchestrator.sqlite` and the captured runner output. It reads the source run
 # directory strictly read-only: its files are hashed before and after the
 # report commands and the check fails on any change. All report artifacts
@@ -59,11 +59,10 @@
 #   than zero and at most two primary credential_use rows in a readable broker
 #   audit database, and every observed difference is an expected restart
 #   difference (quota waiting/elapsed time and waiting-phase transitions) or
-#   the failover decision/failover count difference; any difference outside the
-#   quota waiting reason (`waiting_by_reason` other reasons), in cost or in
-#   token_totals fails the comparison as an unexpected difference. Expected
-#   differences are listed on stderr as `expected difference (restart|failover):
-#   ...`.
+#   the failover decision/failover count difference. Token amounts may differ
+#   between independent calls, but token evidence labels and record counts
+#   must agree. Non-quota waits and cost evidence must still match. Expected
+#   differences are listed on stderr with their restart, failover or usage label.
 #
 # `open` lines:
 # - comparison checks are skipped (`open`) when neither `--reference-dir` nor
@@ -379,12 +378,13 @@ capture() {
 }
 
 # --- Report commands on the finished source run (read-only) ---
+stdout_canaries=(--canary "$CANARY_REPORT" --canary "$CANARY_SOURCE")
 capture trace-json "$BIN" usage-report \
-  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json
+  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json "${stdout_canaries[@]}"
 capture usage-human "$BIN" usage-report \
-  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID"
+  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" "${stdout_canaries[@]}"
 capture usage-json "$BIN" usage-report \
-  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" --json
+  --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" --json "${stdout_canaries[@]}"
 capture export "$BIN" usage-report \
   --db "$SRC_DB" --project "$PROJECT" --task "$TASK_ID" \
   --export "$WORKSPACE/export.json" \
@@ -436,16 +436,16 @@ PY
     --max-output-tokens 1024
   REF_DB="$WORKSPACE/reference/orchestrator.sqlite"
   capture ref-usage-json "$BIN" usage-report \
-    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --json
+    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --json "${stdout_canaries[@]}"
   capture ref-trace-json "$BIN" usage-report \
-    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json
+    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json "${stdout_canaries[@]}"
 elif [[ -n $REFERENCE_DIR ]]; then
   REF_MODE=given
   REF_DB="$REFERENCE_DIR/orchestrator.sqlite"
   capture ref-usage-json "$BIN" usage-report \
-    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --json
+    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --json "${stdout_canaries[@]}"
   capture ref-trace-json "$BIN" usage-report \
-    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json
+    --db "$REF_DB" --project "$PROJECT" --task "$TASK_ID" --trace --json "${stdout_canaries[@]}"
 fi
 
 # --- Canary scans after every report and reference output was written ---
@@ -571,8 +571,10 @@ def runner_answer(root, extra_files=()):
                 and value["answer"]
             ):
                 answers.append(value["answer"])
-    for extra in [root / "run.out", *[pathlib.Path(p) for p in extra_files]]:
-        path = extra
+    direct_log = root / "run.out"
+    if not direct_log.is_file():
+        direct_log = root / "outcome.json"
+    for path in [direct_log, *[pathlib.Path(p) for p in extra_files]]:
         if not path.is_file():
             continue
         try:
@@ -916,11 +918,26 @@ if ref_mode in ("given", "executed") and ref_loaded and usage is not None and tr
         "requested_effort",
         "effective_effort",
     ]
+    run_kinds = trace_kinds(trace)
+    ref_kinds = trace_kinds(ref_trace)
+    paid_handover = (
+        run_kinds[("event", "task_handover_recorded")] == 1
+        and ref_kinds[("event", "task_handover_recorded")] == 0
+        and failovers == 1
+        and labelled(ref_usage.get("failovers")) == 0
+    )
     for field in canonical_fields:
-        if usage.get(field) != ref_usage.get(field):
-            unexpected_differences.append(
-                f"{field} run={json.dumps(usage.get(field))} reference={json.dumps(ref_usage.get(field))}"
-            )
+        left, right = usage.get(field), ref_usage.get(field)
+        if left == right:
+            continue
+        message = f"{field} run={json.dumps(left)} reference={json.dumps(right)}"
+        if (paid_handover and field in ("attempts", "rotations")
+                and isinstance(labelled(left), int) and isinstance(labelled(right), int)
+                and left.get("label") == right.get("label")
+                and labelled(left) == labelled(right) + 1):
+            expected_differences.append(("failover", message))
+        else:
+            unexpected_differences.append(message)
     if usage.get("task_outcome") != ref_usage.get("task_outcome"):
         unexpected_differences.append(
             f"task_outcome run={json.dumps(usage.get('task_outcome'))} reference={json.dumps(ref_usage.get('task_outcome'))}"
@@ -955,22 +972,33 @@ if ref_mode in ("given", "executed") and ref_loaded and usage is not None and tr
                 f"failovers run={failovers} reference={labelled(ref_usage.get('failovers'))}",
             )
         )
-    # No failover route request is authorized, so billed-fallback cost or token
-    # differences are never expected.
-    for field in ("token_totals", "cost"):
-        if usage.get(field) != ref_usage.get(field):
-            unexpected_differences.append(
-                f"{field} run={json.dumps(usage.get(field))} reference={json.dumps(ref_usage.get(field))}"
-            )
+    run_tokens = usage["token_totals"]
+    ref_tokens = ref_usage["token_totals"]
+    run_labels = [(row["label"], row["records"]) for row in run_tokens]
+    ref_labels = [(row["label"], row["records"]) for row in ref_tokens]
+    if run_labels != ref_labels:
+        unexpected_differences.append(
+            f"token evidence labels/counts run={run_labels} reference={ref_labels}"
+        )
+    elif run_tokens != ref_tokens:
+        expected_differences.append((
+            "usage", f"token totals run={json.dumps(run_tokens)} reference={json.dumps(ref_tokens)}"
+        ))
+    if usage.get("cost") != ref_usage.get("cost"):
+        unexpected_differences.append(
+            f"cost run={json.dumps(usage.get('cost'))} reference={json.dumps(ref_usage.get('cost'))}"
+        )
 
-    run_kinds = trace_kinds(trace)
-    ref_kinds = trace_kinds(ref_trace)
+    handover_entries = {("attempt", "attempt_opened"), ("attempt", "attempt_closed"),
+                        ("event", "context_rotated"), ("event", "task_handover_recorded")}
     for key in sorted(set(run_kinds) | set(ref_kinds)):
         if run_kinds[key] == ref_kinds[key]:
             continue
         source, kind = key
         message = f"trace {source}/{kind} entries run={run_kinds[key]} reference={ref_kinds[key]}"
-        if kind == "failover_decision_recorded":
+        if kind == "failover_decision_recorded" or (
+            paid_handover and key in handover_entries and run_kinds[key] == ref_kinds[key] + 1
+        ):
             expected_differences.append(("failover", message))
         elif kind == "task_status_changed":
             expected_differences.append(("restart", message))
@@ -992,7 +1020,7 @@ if ref_mode in ("given", "executed") and ref_loaded and usage is not None and tr
         )
 
     checks[
-        "comparison differences are limited to expected restart and failover differences"
+        "comparison differences are limited to expected restart, failover and usage differences"
     ] = not unexpected_differences
 else:
     if ref_mode in ("given", "executed"):
@@ -1000,7 +1028,7 @@ else:
             "both runs report the same outcome",
             "both runs report the same cited answer",
             "both runs report the same number of effect_confirmed",
-            "comparison differences are limited to expected restart and failover differences",
+            "comparison differences are limited to expected restart, failover and usage differences",
         ):
             checks[name] = False
 

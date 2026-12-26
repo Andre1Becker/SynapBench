@@ -151,9 +151,19 @@ Record the second-device demonstration separately from fixtures: device, LAN add
 
 ## Paired devices
 
-A paired device stays valid across restarts until it is revoked or unused for 30 days. The store (`--api-session-store`, default `<db>.sessions`, mode 0600) keeps only token hashes. A second device can revoke it over the API or in the web UI; on the service host, also while the service runs:
+A paired device stays valid across restarts until it is revoked or unused for 30 days. The store (`--api-session-store`, default `<db>.sessions`, mode 0600) keeps only token hashes. The web UI unpairs the current browser only. The API can revoke another device if its session ID is already known; to list and revoke a lost device, use the service host:
 
 ```bash
 impkeeper enrollment devices --session-store <db>.sessions
-impkeeper enrollment revoke --session-store <db>.sessions --session <session_id>
+impkeeper enrollment revoke --session-store <db>.sessions --session <session_id> --audit-db <api-audit.db>
 ```
+
+A single-device revoke does not clear a pending pairing invitation or revoke a different device that has already paired. If you cannot account for all invitations and devices after losing a paired device, **stop the service first** and contain the whole pairing set:
+
+```bash
+impkeeper enrollment contain --service-stopped --session-store <db>.sessions \
+  --enrollment-token-store <enroll-store.sqlite> --audit-db <api-audit.db>
+impkeeper enrollment reissue --token-file ~/.config/impkeeper/enroll.token
+```
+
+Use the exact stores from the service invocation; use `--no-enrollment-token-store` instead of `--enrollment-token-store` only if no durable invitation store was configured. `--service-stopped` is an operator assertion, not a process check. The stores are separate, so containment is not atomic; on partial failure, keep the service stopped and inspect the audit and counts before retrying. Rotate any other bootstrap token source before restarting. Restart only after containment and rotation succeed, then re-pair known devices. A single revoke without `--audit-db` still works for compatibility, but does not write an audit record.

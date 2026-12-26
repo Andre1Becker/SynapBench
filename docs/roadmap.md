@@ -64,7 +64,7 @@ Open items in the [MVP task list](mvp-task-list.md):
 - **4:** canary absence in model input is only observable with the loopback fixture.
 - **6:** diffs in the live view.
 - **9:** demonstration run with fresh smoke runs for both providers, comparison with an uninterrupted run, redacted trace and usage report.
-- **11:** fresh independent agent review, owner manual checks, documented acceptance.
+- **11:** [independent pre-demo review](packages/evidence/WP15-integration-release-slices.md#independent-pre-demo-review) recorded; retain the owner-reported manual checks and document the live demonstration.
 
 ## Open work (ordered)
 
