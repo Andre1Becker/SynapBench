@@ -314,10 +314,16 @@ pub struct Provider {
     seen: Arc<Mutex<Vec<Exchange>>>,
     script: Arc<Mutex<Scripted>>,
     output_tokens: Arc<Mutex<u32>>,
+    delay: Arc<Mutex<Duration>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Provider {
+    /// Holds every reply back, so a task stays observably `running`.
+    pub fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().expect("delay") = delay;
+    }
+
     pub fn set_output_tokens(&self, tokens: u32) {
         *self.output_tokens.lock().expect("output tokens") = tokens;
     }
@@ -347,6 +353,16 @@ impl Provider {
 pub struct Tls {
     cert_pem: String,
     config: Arc<rustls::ServerConfig>,
+}
+
+impl Tls {
+    pub fn cert_pem(&self) -> &str {
+        &self.cert_pem
+    }
+
+    pub fn server_config(&self) -> Arc<rustls::ServerConfig> {
+        Arc::clone(&self.config)
+    }
 }
 
 pub fn tls() -> Tls {
@@ -419,6 +435,8 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
     let script_thread = Arc::clone(&script);
     let output_tokens = Arc::new(Mutex::new(60));
     let output_tokens_thread = Arc::clone(&output_tokens);
+    let delay = Arc::new(Mutex::new(Duration::ZERO));
+    let delay_thread = Arc::clone(&delay);
     let handle = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(120);
         while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -491,6 +509,7 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
                 .lock()
                 .expect("seen")
                 .push(Exchange { body, refusal });
+            thread::sleep(*delay_thread.lock().expect("delay"));
             let tls = stream.get_mut();
             let retry_header = retry_after
                 .map(|seconds| format!("Retry-After: {seconds}\r\n"))
@@ -510,6 +529,7 @@ fn start_scripted(tls: &Tls, profile: Profile, initial: Scripted) -> Provider {
         seen,
         script,
         output_tokens,
+        delay,
         handle: Some(handle),
     }
 }

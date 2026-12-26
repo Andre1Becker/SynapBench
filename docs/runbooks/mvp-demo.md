@@ -366,3 +366,40 @@ Build `cargo build --locked -p impkeeper-cli --bins` on the reviewed candidate. 
 | **Expected total for the smoke, handover and comparison** | **4** | **2** |
 
 The injected request in the handover makes no provider connection. The test expects one confirmed read and the same cited answer as the uninterrupted reference. The segment above does not restart the handover service or exercise a remote browser. Use the recorded restart, denial and LAN evidence in section 11; if a fresh browser run is needed, section 8's `--live` step expects three additional DeepSeek requests and zero Mistral requests. These are successful-path counts, not billing receipts or a universal transport cap. The prior second-device browser run only establishes that completion happened after disconnect; the stricter running-state check and the complete single-task restart/handover/LAN sequence remain open. For an already retained matching uninterrupted reference, `--reference-dir "$REFERENCE_DIR"` costs zero requests; without either reference option the report costs zero requests and leaves comparison open.
+
+## 13. Owner sequence — one task through the whole scenario
+
+`scripts/mvp/single-task.sh` drives [work plan](../work-plan.md#mvp-acceptance-scenario--recover-a-coding-task-remotely) steps 1–5 on one task (`single-task`), headless, with `ok`/`FAIL` lines. It does not cover all of those steps (see below). It reads the seeded version-2 route and stores, works on copies and needs a billed failover route. The command below authorizes **one** billed provider-B request:
+
+```bash
+cargo build --locked -p impkeeper-cli --bins
+API_ADDR=<lan-ip>:8443 CLIENT_SSH=<user@second-device> SSH_KEY=<key> \
+  bash scripts/mvp/single-task.sh --authorize-paid-fallback
+```
+
+Without `CLIENT_SSH` the API client runs on the service host, which proves the sequence but not the second device. The device needs key-based SSH, bash, `python3` and access to `API_ADDR`.
+
+Not covered by a passing run, so steps 1–5 are not complete:
+
+- step 1: the task ID and progress are not shown in a live UI by default;
+- step 4: the comparison with an uninterrupted run is separate (`live-report.sh`, below);
+- step 5: the disconnect during `running` is an API client's, not a browser's, unless `BROWSER=1`; the `BROWSER_SSH` device variant has never been run.
+
+Before service 1, the script checks with `scan-canaries` that the seeded sibling project B holds both canaries, and requires `impkeeper run --report ../project-b/reports/test-report.json` from project A to be refused without creating a database (no provider request).
+
+1. Service 1 (paid fallback denied, `--inject-quota-at-request 2`, `--approve-read`; running the script is that read approval): the client enrolls, submits the task, sees it `running`, persists its cursor and disconnects. Provider A answers the tool turn, the report is read once, the injected 429 parks the task in `waiting_for_quota` and the client replays to that state. Service 1 would wake the task itself after `QUOTA_WAIT_MS` (default 60000, accepted 10000–600000) and send provider A a real request, so the script cuts the client's replay off and stops service 1 after half that time, then requires one runner invocation and exactly two provider-A credential uses.
+2. The service restarts with paid fallback authorized and `--inject-quota-at-request 1`: the wake's request to A is injected, the same task is handed to provider B and completes.
+3. The client replays from its saved cursor to `completed`, is refused for project B, revokes its session, and revoked and anonymous requests are denied on the task read, a control and the event stream. `trace.json` and `export.json` are written with both project-B canaries registered.
+
+On exit the script deletes its copies of the vault and passphrase, the run's TLS key, the enrollment tokens and the client session values, and moves the seeded project B to `<run dir>.project-b`. The source route and stores are untouched.
+
+| Provider | Real requests | Injected (no connection) | `credential_use` audit rows |
+| --- | ---: | ---: | ---: |
+| A (DeepSeek) | 1 | 2 | 3 |
+| B (Mistral) | 1 | 0 | 1 |
+
+- A second invocation refuses because the run directory `~/.local/share/impkeeper/live-run/single-task` exists. After a failed run, inspect it before choosing a new `RUN_DIR`; do not repeat live steps to diagnose a report failure.
+- The `running` window lasts as long as provider A's tool turn. If A answers before the client's check, the run still finishes and ends with `FAIL` on the disconnect lines only.
+- `BROWSER=1` lets a browser submit the task and close while the UI shows it `running` (build `ui/dist/web` first; Playwright from `ui/node_modules` or `NODE_PATH`; `CHROMIUM_PATH` for a local browser, `BROWSER_SSH` and `REMOTE_CHROME` for a device; do not set `CLIENT_SSH`). The API client then replays on the service host. The local browser variant passed against the fixture on the development host; the `BROWSER_SSH` variant has not been run. A real browser needs longer than the API client, so it is more likely to miss a short window.
+- Trace comparison with an uninterrupted run: `bash scripts/mvp/live-report.sh --reference-dir <retained reference> <run dir>` (no provider request). `--with-reference` does not work on this run directory because its vault copy is deleted.
+- Fixture proof (not live evidence): `cargo test --locked -p impkeeper-cli --test single_task_sequence`; CI runs it without the browser variant, which is `IMPKEEPER_BROWSER_DISCONNECT=1` with `CHROMIUM_PATH` set, run locally.

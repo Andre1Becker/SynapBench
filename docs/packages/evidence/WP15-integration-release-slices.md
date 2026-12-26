@@ -190,3 +190,21 @@ The owner ran the demo segment for `516a036`. The two fresh successful smokes ar
 - **Request accounting:** six successful requests by the script paths and usage evidence (four DeepSeek, two Mistral), plus the earlier refused Mistral smoke. The injected turn made no provider connection. The agent read the artifacts and SQLite copies only; the original database and sidecars were unchanged and no live request was made by an agent.
 
 This records the live smoke, handover and comparison segment, not the complete single-task restart/handover/LAN sequence or a new browser disconnect observation.
+
+## Single-task MVP sequence result (fixture-backed, 2026-12-26)
+
+Status: implemented, independently reviewed (verdict block; findings fixed below); remote CI recorded separately. No live provider call, real credential or spend.
+
+Already working before this slice: injected 429 with handover or denial in one invocation (`crates/impkeeper-cli/tests/provider_route_failover.rs`); restart and primary-route wake; `scripts/mvp/live-remote.sh` with its client (restart and cursor replay, primary-only route); `scripts/mvp/live-browser-remote.mjs` (browser closed before the task ran). No product gap was found: the existing `serve` options express the whole sequence.
+
+Added: `scripts/mvp/single-task.sh`, `single-task-client.py`, `single-task-browser.mjs`; `crates/impkeeper-cli/tests/single_task_sequence.rs`; a reply delay in the loopback fixture provider; `Cache-Control: no-store` on the two administrator enrollment-token responses. [Runbook section 13](../../runbooks/mvp-demo.md#13-owner-sequence--one-task-through-the-whole-scenario) has the owner command and request counts. The fallback denial is part of the main sequence (service 1), not a separate variant.
+
+Independent review findings, all fixed with tests: service 1 could wake the parked task and send a real provider-A request while the client was still replaying (the parked phase now has a hard limit, service 1 is stopped after half of `QUOTA_WAIT_MS`, values under 10000 are refused and two provider-A credential uses are required before service 2); the canary checks had no positive control; the zero-request project-B report probe was missing; the client could not read again after a socket timeout; and the coverage claim for steps 1–5 was too broad. Minor fixes: browser preflight before the run directory exists, deletion of secret copies, session cookie and second-device token in the leak scan, a free CDP port, and asserted `FAIL` texts.
+
+Not covered, so this is not a complete steps 1–5 proof: no live-UI task ID or progress by default; the comparison with an uninterrupted run is separate (`live-report.sh`); the disconnect is an API client's, not a browser's, unless `BROWSER=1`; `BROWSER_SSH` has never been run.
+
+Local fixture checks: `cargo test --locked -p impkeeper-cli --test single_task_sequence` covers the whole sequence, the client run through a stand-in `ssh`, the missed `running` window, the missing authorization argument, a refusing provider B (one request, no retry) and a repeated invocation; with `IMPKEEPER_BROWSER_DISCONNECT=1 CHROMIUM_PATH=/usr/bin/chromium` it also covers the local headless browser (kept outside CI).
+
+Gates on the final tree (2026-12-27, local): `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets --locked --no-fail-fast` (1629 passed, 0 failed, 0 ignored; includes `docs_links`; the browser test returns early without `IMPKEEPER_BROWSER_DISCONNECT`) and `scripts/check-commits.sh origin/master..HEAD`. The local browser variant was run separately and passed.
+
+Not established: any live result, a real second device or SSH connection, the `BROWSER_SSH` variant, and canary absence in live model input (only the fixture provider observes request bodies). MVP items 9 and 11 stay open until the owner runs the script.

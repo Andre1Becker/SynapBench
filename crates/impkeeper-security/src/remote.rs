@@ -1528,6 +1528,15 @@ fn handle_enroll(shared: &Shared, request: &HttpRequest, peer: &str) -> EnrollRe
     EnrollResult { response }
 }
 
+/// A one-time enrollment token must never be cached.
+fn enrollment_token_response(token: &str) -> HttpResponse {
+    let mut response = HttpResponse::json(200, json!({"enrollment_token": token}));
+    response
+        .extra_headers
+        .push(("Cache-Control".into(), "no-store".into()));
+    response
+}
+
 fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome) -> HttpResponse {
     let path = request.path.as_str();
     if request.method == "GET" && path == SESSION_PATH {
@@ -1628,7 +1637,7 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome) -> HttpResp
             "allowed",
             json!({"enrollment_reissued": true}),
         );
-        return HttpResponse::json(200, json!({"enrollment_token": token}));
+        return enrollment_token_response(&token);
     }
 
     if request.method == "POST" && path == "/api/v1/admin/device-enrollments" {
@@ -1659,7 +1668,7 @@ fn route(shared: &Shared, request: &HttpRequest, auth: &AuthOutcome) -> HttpResp
             "allowed",
             json!({"enrollment_issued": true}),
         );
-        return HttpResponse::json(200, json!({"enrollment_token": token}));
+        return enrollment_token_response(&token);
     }
 
     if request.method == "POST" && path == "/api/v1/admin/interactive-grants" {
@@ -5091,6 +5100,12 @@ mod tests {
         }
     }
 
+    fn no_store(headers: &HashMap<String, String>) -> bool {
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store")
+    }
+
     fn parse_response(raw: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
         let text = String::from_utf8_lossy(raw);
         let mut parts = text.splitn(2, "\r\n\r\n");
@@ -8366,13 +8381,14 @@ mod tests {
 
             // Reissue on the store-less server rotates the in-memory token and
             // audits metadata only.
-            let (status, _, body) = owner.send_raw(
+            let (status, headers, body) = owner.send_raw(
                 "POST",
                 "/api/v1/admin/device-enrollments/reissue",
                 &[],
                 b"{}",
             );
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert!(no_store(&headers), "{headers:?}");
             let value: Value = serde_json::from_slice(&body).unwrap();
             assert!(
                 value["enrollment_token"]
@@ -8387,6 +8403,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(row, r#"{"enrollment_reissued":true}"#);
+            let (status, headers, _) =
+                owner.send_raw("POST", "/api/v1/admin/device-enrollments", &[], b"{}");
+            assert_eq!(status, 200);
+            assert!(no_store(&headers), "{headers:?}");
             server.shutdown();
         }
 
